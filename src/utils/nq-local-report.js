@@ -131,9 +131,9 @@ function mediaTable(pairs) {
     '<div class="media-pair">' + pair.map(({name, state, region, type}) => {
       const stateColor = statusClass(state)
       return '<div class="service"><b>' + escapeHtml(name) + '</b>' +
-        '<span class="' + stateColor + '">' + escapeHtml(state || '—') + '</span>' +
-        '<span class="region' + (region === '[]' || !region ? ' muted' : '') + '">' + escapeHtml(region || '—') + '</span>' +
-        '<span class="method ' + statusClass(type) + '">' + escapeHtml(type || '—') + '</span></div>'
+        '<span class="' + stateColor + '">' + escapeHtml(state || '') + '</span>' +
+        '<span class="region' + (region === '[]' || !region ? ' muted' : '') + '">' + escapeHtml(region || '') + '</span>' +
+        '<span class="method ' + statusClass(type) + '">' + escapeHtml(type || '') + '</span></div>'
     }).join('') + '</div>'
   ).join('') + '</div>'
 }
@@ -236,9 +236,9 @@ export function localReportResponse(report, serverName) {
     'section,h2,.data,.terminal-line{margin:0;padding:0}h2{font:inherit;color:#f1f1f1;white-space:pre}section{padding:0}.terminal-line{white-space:pre;min-height:1.2em}' +
     '.divider-line{color:#c7c7c7}.report-banner,.report-meta{text-align:center;width:72ch;color:#f1f1f1}.report-banner{font-weight:700}.report-meta{font-size:inherit}.report-footer{color:#d9d9d9;font-style:italic}.ip{color:#42c6cf}' +
     '.field,.db-name{color:#42a5af}.db-name{font-style:italic}.base-value,.region{color:#91ba55}.good{color:#a4cf62}.bad{color:#ff6969}.warn{color:#e8c44c}.muted,.region.muted{color:#999}' +
-    '.section-1 .good,.section-2 .good,.section-5 .service .good{color:#fff;background:#4d8c0e}.section-1 .good,.section-2 .good{padding:0 1ch}.section-3 .good{border-left:3px solid #589c0b}.section-3 .bad{border-left:3px solid #d21616}.section-3 .warn{border-left:3px solid #b89b00}' +
+    '.section-1 .good,.section-2 .good,.section-5 .service .good{color:#fff;background:#4d8c0e}.section-3 .good{border-left:3px solid #589c0b}.section-3 .bad{border-left:3px solid #d21616}.section-3 .warn{border-left:3px solid #b89b00}' +
     '.risk-scale{display:inline-flex;width:48ch;vertical-align:baseline}.risk-level{display:inline-block;flex:1;color:#fff;text-align:center;font-style:italic}.risk-0,.risk-1{background:#508e08}.risk-2{background:#b49a04}.risk-3,.risk-4{background:#c91515}' +
-    '.media-grid{width:72ch}.media-pair{display:grid;grid-template-columns:35ch 35ch;gap:2ch;position:relative}.media-pair:has(.service:nth-child(2))::after{content:"|";position:absolute;left:35.5ch;color:#777}.service{display:grid;grid-template-columns:10ch 8ch 7ch 8ch;gap:0;align-items:baseline;min-height:1.2em}.service b{font-weight:400;font-style:italic;color:#42a5af}.service span{text-align:center;white-space:nowrap;width:max-content;min-width:5ch}.service .good,.service .bad,.service .warn,.service .muted:not(.region){padding:0 .5ch}.service .bad{color:white;background:#c91515}.service .warn{color:#fff;background:#a18400}.service .muted:not(.region){background:#505050;color:#e1e1e1}.service .region{background:none}.service .method:empty{background:none}' +
+    '.media-grid{width:72ch}.media-pair{display:grid;grid-template-columns:35ch 35ch;gap:2ch;position:relative}.media-pair:has(.service:nth-child(2))::after{content:"|";position:absolute;left:35.5ch;color:#777}.service{display:grid;grid-template-columns:10ch 8ch 7ch 8ch;gap:0;align-items:baseline;min-height:1.2em}.service b{font-weight:400;font-style:italic;color:#42a5af}.service span{text-align:center;white-space:nowrap;width:max-content;min-width:5ch}.service .good,.service .bad,.service .warn,.service .muted:not(.region){padding:0 .5ch}.service .bad{color:white;background:#c91515}.service .warn{color:#fff;background:#a18400}.service .muted:not(.region){background:#505050;color:#e1e1e1}.service .region{background:none}.service span:empty{background:none;padding:0}' +
     'details{margin:8px 0;color:#aaa;font:12px/1.4 system-ui,sans-serif}summary{cursor:pointer}details pre{font:13px/1.25 ui-monospace,Consolas,monospace;white-space:pre;overflow-x:auto;background:#1e1e1e;padding:10px;color:#ddd}' +
     '@media(max-width:640px){body{padding:6px}.terminal{padding:12px;font-size:12px}.page-meta{font-size:11px}}' +
     '</style></head><body><main><div class="page-meta"><strong>' + escapeHtml(title) + '</strong> · ' +
