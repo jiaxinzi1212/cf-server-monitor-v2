@@ -137,61 +137,95 @@ BASE_URL="${BASE_URL%/update}"
 REPORT_ENDPOINT="$BASE_URL/api/tq-report"
 TMP_DIR=$(mktemp -d /tmp/cfsm-tq-local.XXXXXX)
 TQ_SCRIPT="$TMP_DIR/runTcpQuality.sh"
+TQ_CORE="$TMP_DIR/runTcpQuality-core.sh"
+TQ_ROOTFS="$TMP_DIR/runTcpQuality-rootfs.sh"
 TMP_OUTPUT="$TMP_DIR/output.log"
-CLEAN_OUTPUT="$TMP_DIR/clean.log"
 LOCAL_REPORT="$TMP_DIR/report.txt"
 PAYLOAD="$TMP_DIR/payload.json"
 RESPONSE="$TMP_DIR/response.json"
+CSV_DIR="$TMP_DIR/csv"
+mkdir -m 700 "$CSV_DIR"
 
-echo "[$(date '+%F %T')] Preparing TcpQuality Guangdong IPv4 test" >> "$LOG_FILE"
-echo "[INFO] Guangdong IPv4 single-thread speedtest; log: $LOG_FILE"
-if ! curl -fsSL --retry 3 --connect-timeout 15 --max-time 90 \
-  https://raw.githubusercontent.com/ibsgss/TcpQuality/main/runTcpQuality.sh -o "$TQ_SCRIPT" ||
-  ! bash -n "$TQ_SCRIPT"; then
-  echo "[$(date '+%F %T')] ERROR: TcpQuality download or syntax check failed" >> "$LOG_FILE"
+echo "[$(date '+%F %T')] Preparing TcpQuality Guangdong dual-stack test" >> "$LOG_FILE"
+echo "[INFO] Guangdong dual-stack TCP quality, single-thread speedtest and international interconnect; log: $LOG_FILE"
+RAW_BASE=https://raw.githubusercontent.com/ibsgss/TcpQuality/main
+for file in runTcpQuality.sh runTcpQuality-core.sh runTcpQuality-rootfs.sh; do
+  if ! curl -fsSL --retry 3 --connect-timeout 15 --max-time 120 \
+      "$RAW_BASE/$file" -o "$TMP_DIR/$file" || ! bash -n "$TMP_DIR/$file"; then
+    echo "[$(date '+%F %T')] ERROR: TcpQuality download or syntax check failed: $file" >> "$LOG_FILE"
+    exit 1
+  fi
+done
+
+# CFSM scope adapter. Upstream province filtering disables Apple speedtests;
+# enable those for this explicit Guangdong run, retain Shenzhen IPv6 only,
+# and skip the extra IPv4 large-packet suite. Never silently run a nationwide
+# speedtest if the upstream function/anchors change.
+awk '
+  $0 == "speedtest_applecdn_tests_enabled() {" {
+    print
+    print "  [ \"$SPEEDTEST_APPLECDN_ENABLED\" = \"1\" ]"
+    print "  return $?"
+    a++; next
+  }
+  $0 == "      重庆) label=\"重庆移动\" ;;" {
+    print "      重庆) continue ;;"
+    b++; next
+  }
+  $0 == "  if [ \"$ipv4_enabled\" -eq 1 ] && [ \"$test_cdn\" -eq 1 ]; then" {
+    print "  if false; then # CFSM: omit extra IPv4 large packet suite"
+    c++; next
+  }
+  $0 == "  SPEEDTEST_ROWS+=(\"IPv6;\${values[0]};\${values[1]};\")" {
+    print "  SPEEDTEST_ROWS+=(\"IPv6;\${values[0]};\${values[1]:-};\")"
+    d++; next
+  }
+  $0 == "        SPEEDTEST_ROWS+=(\"IPv6;\${ipv6_values[0]};\${ipv6_values[1]};\")" {
+    print "        SPEEDTEST_ROWS+=(\"IPv6;\${ipv6_values[0]};\${ipv6_values[1]:-};\")"
+    e++; next
+  }
+  { print }
+  END {if (a!=1 || b!=1 || c!=1 || d!=1 || e!=1) exit 1}
+' "$TQ_CORE" > "$TMP_DIR/core-adapted.sh" &&
+bash -n "$TMP_DIR/core-adapted.sh" || {
+  echo "[$(date '+%F %T')] ERROR: upstream scope adapter changed; refusing wider tests" >> "$LOG_FILE"
   exit 1
-fi
+}
+mv -f "$TMP_DIR/core-adapted.sh" "$TQ_CORE"
+
 if [ "$SCHEDULED" -eq 1 ]; then
   ATTEMPT_TMP=$(mktemp "$STATE_DIR/.attempt.XXXXXX")
   printf '%s\n' "$BJ_MONTH" > "$ATTEMPT_TMP"
   mv -f "$ATTEMPT_TMP" "$LAST_ATTEMPT"
 fi
-echo "[$(date '+%F %T')] TcpQuality Guangdong IPv4 single-thread test started" >> "$LOG_FILE"
-# Only Guangdong three carriers. No public ranking/report upload, no staged qdisc option.
-# The upstream rootfs wrapper owns and cleans its mounts.
+echo "[$(date '+%F %T')] TcpQuality Guangdong dual-stack test started" >> "$LOG_FILE"
+# Use the upstream rootfs output export rather than scraping the terminal.
+# The normal Guangdong v6 probe supplies TCP quality, not fabricated bandwidth.
+# Do not allow staged qdisc changes or third-party report/rank uploads.
 set +e
-TERM=xterm bash "$TQ_SCRIPT" --only-speedtest --province gd -v4 --no-rank-upload >"$TMP_OUTPUT" 2>&1
+TERM=xterm TCPQUALITY_RAW_BASE="$RAW_BASE" TCPQUALITY_OUTPUT_DIR="$CSV_DIR" \
+  bash "$TQ_SCRIPT" --province gd --speedtest --intl --no-rank-upload >"$TMP_OUTPUT" 2>&1
 TEST_RC=$?
 set -e
 cat "$TMP_OUTPUT" >> "$LOG_FILE"
-ESC=$(printf '\033')
-LC_ALL=C tr '\r' '\n' < "$TMP_OUTPUT" |
-  LC_ALL=C sed -E "s/$ESC\\[[0-?]*[ -/]*[@-~]//g" |
-  LC_ALL=C tr -d '\000-\010\013\014\016-\037\177' > "$CLEAN_OUTPUT"
 
-# The initial progress banner also says "单线程测速"; restart collection
-# at each matching heading and accept only a complete final table.
-awk '
-  /^[[:space:]]*单线程测速[[:space:]]*$/ {buf="单线程测速\n"; collecting=1; next}
-  collecting {
-    if ($0 ~ /^[[:space:]]*注：代理速度由回程速度\+下载速度的短板决定。[[:space:]]*$/) {
-      saved=buf "注：代理速度由回程速度+下载速度的短板决定。\n"
-      collecting=0
-    } else if ($0 !~ /^[[:space:]]*$/) {
-      buf=buf $0 "\n"
-    }
-  }
-  END {if (saved!="") printf "%s",saved; else exit 1}
-' "$CLEAN_OUTPUT" > "$LOCAL_REPORT" || {
-  echo "[$(date '+%F %T')] ERROR: no completed TQ table (exit=$TEST_RC)" >> "$LOG_FILE"
+shopt -s nullglob
+CSV_FILES=("$CSV_DIR"/zstatic_nping_*.csv)
+shopt -u nullglob
+if [ "${#CSV_FILES[@]}" -ne 1 ] || [ ! -s "${CSV_FILES[0]:-}" ]; then
+  echo "[$(date '+%F %T')] ERROR: no unique completed TQ CSV (exit=$TEST_RC)" >> "$LOG_FILE"
   exit 1
-}
-if [ "$(wc -c < "$LOCAL_REPORT")" -gt 32768 ]; then
+fi
+if [ "$(wc -c < "${CSV_FILES[0]}")" -gt 131072 ]; then
   echo "[$(date '+%F %T')] ERROR: TQ report too large" >> "$LOG_FILE"
   exit 1
 fi
+# D1 normalizes only the requested rows, removing destination IPs and
+# unrelated raw fields. The original CSV never gets stored in D1.
+printf '%s\n' 'CFSM TQ CSV v2' > "$LOCAL_REPORT"
+cat "${CSV_FILES[0]}" >> "$LOCAL_REPORT"
 if [ "$TEST_RC" -ne 0 ]; then
-  echo "[$(date '+%F %T')] WARN: upstream exit=$TEST_RC; validating completed table" >> "$LOG_FILE"
+  echo "[$(date '+%F %T')] WARN: upstream exit=$TEST_RC; validating completed CSV" >> "$LOG_FILE"
 fi
 TESTED_AT=$(date +%s)
 jq -n --arg id "$SERVER_ID" --arg secret "$SECRET" \
@@ -226,7 +260,7 @@ SCHEDULE_TMP=$(mktemp -d)
 if [ "$SCHEDULER" = systemd ]; then
   cat > "$SCHEDULE_TMP/cfsm-tcpquality.service" <<'UNIT_EOF'
 [Unit]
-Description=CF Server Monitor TcpQuality Guangdong speedtest
+Description=CF Server Monitor TcpQuality Guangdong and international tests
 After=network-online.target
 Wants=network-online.target
 
@@ -278,7 +312,7 @@ if [ "$SCHEDULER" != busybox ] && [ -f "$BUSYBOX_CRON" ] &&
   sed '/# CFSM_TCPQUALITY[[:space:]]*$/d' "$BUSYBOX_CRON" > "$SCHEDULE_TMP/busybox.clean"
   install -m 600 "$SCHEDULE_TMP/busybox.clean" "$BUSYBOX_CRON"
 fi
-echo "[OK] TQ Guangdong IPv4 monthly schedule: 1st at 05:00 Asia/Shanghai ($SCHEDULER)"
+echo "[OK] TQ Guangdong dual-stack monthly schedule: 1st at 05:00 Asia/Shanghai ($SCHEDULER)"
 echo "[INFO] At most one automatic speedtest attempt per month. Manual tests remain available."
 echo "[INFO] Existing NQ/IPQuality schedules unchanged. Backups: $BACKUP"
 if [ "$SCHEDULER" = systemd ]; then
