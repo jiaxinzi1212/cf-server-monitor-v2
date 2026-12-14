@@ -45,6 +45,9 @@ const csvRows = [
 const csvFixture='CFSM TQ CSV v2\n\uFEFF'+csvHeader+'\n'+csvRows.join('\n')
 const coreFixture = [
   '#!/bin/bash',
+  'speedtest_group_specs() {',
+  '  printf "%s" "nationwide"',
+  '}',
   'speedtest_applecdn_tests_enabled() {',
   '  return 1',
   '}',
@@ -172,6 +175,7 @@ function runMocked({locked=false,incomplete=false,scheduled=false,day='01',hour=
       '#!/bin/bash',
       'set -e',
       'test "$*" = "--province gd --speedtest --intl --no-rank-upload"',
+      'grep -Fq "广东|cn-guangzhou|unlimited" "$(dirname "$0")/runTcpQuality-core.sh"',
       'grep -Fq "重庆) continue ;;" "$(dirname "$0")/runTcpQuality-core.sh"',
       'grep -Fq "CFSM: omit extra IPv4 large packet suite" "$(dirname "$0")/runTcpQuality-core.sh"',
       'printf "upstream fixture ran\\n"',
