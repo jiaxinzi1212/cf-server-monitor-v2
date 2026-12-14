@@ -160,7 +160,18 @@ const nodeQualityTitle = computed(() => {
 
 function openNodeQuality() {
   const url = String(props.server?.nq_url || '')
-  if (!/^https:\/\/(?:www\.)?nodequality\.com\/r\//i.test(url)) return
+  const id = String(props.server?.id || '')
+  const localPath = '/api/nq-open?id=' + encodeURIComponent(id)
+  if (id && url === localPath) {
+    try {
+      const base = new URL(props.server?.source || window.location.origin, window.location.origin)
+      if (!['http:', 'https:'].includes(base.protocol)) return
+      window.open(new URL(localPath, base).href, '_blank', 'noopener,noreferrer')
+    } catch (_) { /* Ignore malformed source addresses. */ }
+    return
+  }
+  if (!/^https:\/\/(?:www\.)?nodequality\.com\/r\/[A-Za-z0-9_-]+\/?$/i.test(url) &&
+      !/^https:\/\/report\.check\.place\/ip\/[A-Za-z0-9_-]+\.svg\/?$/i.test(url)) return
   window.open(url, '_blank', 'noopener,noreferrer')
 }
 
