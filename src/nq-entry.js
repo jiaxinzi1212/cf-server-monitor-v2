@@ -1,7 +1,7 @@
 import app, { MetricsBroadcaster as BaseMetricsBroadcaster } from './index.js'
 import { loadSiteSettings } from './utils/settings.js'
 import { checkAuth } from './middleware/auth.js'
-import { LOCAL_IP_REPORT, normalizeLocalReport, localReportPath, externalReportUrl, readReportJson, localReportResponse, ensureReportTextColumn } from './utils/nq-local-report.js'
+import { LOCAL_IP_REPORT, LOCAL_NQ_REPORT, normalizeLocalReport, selectReportStorage, localReportPath, externalReportUrl, readReportJson, localReportResponse, ensureReportTextColumn } from './utils/nq-local-report.js'
 
 // Wrangler 需要在 Worker 入口文件中直接看到 Durable Object class。
 export class MetricsBroadcaster extends BaseMetricsBroadcaster {}
@@ -298,7 +298,7 @@ async function handleNodeQualityOpen(request, env) {
     return nqExpiredResponse()
   }
 
-  if (report.report_url === LOCAL_IP_REPORT) return localReportResponse(report, server.name)
+  if (normalizeLocalReport(report.report_text)) return localReportResponse(report, server.name)
   const reportUrl = externalReportUrl(report.report_url)
 
   if (!reportUrl) {
@@ -325,9 +325,7 @@ async function handleNodeQualityReport(request, env) {
 
   const serverId = String(body?.id || '').trim()
   const secret = String(body?.secret || '')
-  const externalUrl = externalReportUrl(body?.report_url || body?.url)
-  const reportText = normalizeLocalReport(body?.report_text)
-  const reportUrl = externalUrl || (reportText ? LOCAL_IP_REPORT : '')
+  const { reportText, reportUrl, mode } = selectReportStorage(body)
   const testedAt = normalizeTestedAt(body?.tested_at)
 
   if (!serverId) {
@@ -337,7 +335,7 @@ async function handleNodeQualityReport(request, env) {
     return jsonResponse({ error: 'Invalid secret', code: 401 }, 401)
   }
   if (!reportUrl) {
-    return jsonResponse({ error: 'Invalid report URL or incomplete IPQuality text', code: 400 }, 400)
+    return jsonResponse({ error: 'Invalid report URL or incomplete local quality report', code: 400 }, 400)
   }
 
   await ensureNodeQualitySchema(env.DB)
@@ -354,7 +352,7 @@ async function handleNodeQualityReport(request, env) {
   await env.DB.prepare(`
     INSERT INTO nodequality_reports (server_id, report_url, tested_at, created_at, report_text)
     VALUES (?, ?, ?, ?, ?)
-  `).bind(serverId, reportUrl, testedAt, now, reportUrl === LOCAL_IP_REPORT ? reportText : null).run()
+  `).bind(serverId, reportUrl, testedAt, now, reportText || null).run()
 
   // 每台服务器最多保留最近 24 份（按每月两次约等于一年历史）。
   await env.DB.prepare(`
@@ -372,8 +370,8 @@ async function handleNodeQualityReport(request, env) {
     success: true,
     id: serverId,
     name: server.name || '',
-    report_url: reportUrl === LOCAL_IP_REPORT ? localReportPath(serverId) : reportUrl,
-    report_mode: reportUrl === LOCAL_IP_REPORT ? 'local' : 'external',
+    report_url: mode === 'local' ? localReportPath(serverId) : reportUrl,
+    report_mode: mode,
     tested_at: testedAt
   })
 }
@@ -382,12 +380,13 @@ async function getLatestReports(db) {
   await ensureNodeQualitySchema(db)
 
   const { results = [] } = await db.prepare(`
-    SELECT server_id, report_url, tested_at
+    SELECT server_id, report_url, tested_at, has_local_report
     FROM (
       SELECT
         server_id,
         report_url,
         tested_at,
+        CASE WHEN report_text IS NOT NULL AND length(report_text) > 0 THEN 1 ELSE 0 END AS has_local_report,
         ROW_NUMBER() OVER (
           PARTITION BY server_id
           ORDER BY tested_at DESC, id DESC
@@ -398,7 +397,7 @@ async function getLatestReports(db) {
   `).all()
 
   return new Map(results.map(row => [String(row.server_id), {
-    nq_url: row.report_url === LOCAL_IP_REPORT ? localReportPath(row.server_id) : row.report_url,
+    nq_url: Number(row.has_local_report) === 1 || [LOCAL_IP_REPORT, LOCAL_NQ_REPORT].includes(row.report_url) ? localReportPath(row.server_id) : row.report_url,
     nq_updated_at: Number(row.tested_at) || 0
   }]))
 }

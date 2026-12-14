@@ -178,26 +178,27 @@ if ! command -v jq >/dev/null 2>&1; then
   exit 1
 fi
 
-# Retain a valid legacy URL. If it is unavailable, upload the actual saved report.
-# -o .txt contains only the report, not ads or progress output.
-if [ -n "$REPORT_URL" ]; then
+# CF local report always takes priority, even when SVG generation succeeds.
+# Keep a valid SVG as an optional backup. Never invent missing test results.
+if [ -s "$LOCAL_REPORT" ] &&
+   grep -Eiq 'IP质量体检报告|IP QUALITY CHECK REPORT' "$LOCAL_REPORT" &&
+   grep -Eiq '黑名单检测|BLACKLIST' "$LOCAL_REPORT" &&
+   [ "$(wc -c < "$LOCAL_REPORT")" -le 32768 ]; then
+  MODE=local
+  echo "[$(date '+%F %T')] Local-first IPQuality report" >> "$LOG_FILE"
+  jq -n --arg id "$SERVER_ID" --arg secret "$SECRET" \
+    --rawfile report_text "$LOCAL_REPORT" --arg report_url "$REPORT_URL" \
+    --argjson tested_at "$TESTED_AT" \
+    '{id:$id,secret:$secret,report_text:$report_text,report_url:$report_url,tested_at:$tested_at}' > "$PAYLOAD_FILE"
+elif [ -n "$REPORT_URL" ]; then
   MODE=external
+  echo "[$(date '+%F %T')] WARN: local report incomplete; using external backup" >> "$LOG_FILE"
   jq -n --arg id "$SERVER_ID" --arg secret "$SECRET" \
     --arg report_url "$REPORT_URL" --argjson tested_at "$TESTED_AT" \
     '{id:$id,secret:$secret,report_url:$report_url,tested_at:$tested_at}' > "$PAYLOAD_FILE"
 else
-  MODE=local
-  if [ ! -s "$LOCAL_REPORT" ] ||
-     ! grep -Eiq 'IP质量体检报告|IP QUALITY CHECK REPORT' "$LOCAL_REPORT" ||
-     ! grep -Eiq '黑名单检测|BLACKLIST' "$LOCAL_REPORT" ||
-     [ "$(wc -c < "$LOCAL_REPORT")" -gt 32768 ]; then
-    echo "[$(date '+%F %T')] ERROR: neither a report URL nor a complete local IPQuality report (exit=$TEST_RC)" >> "$LOG_FILE"
-    exit 1
-  fi
-  echo "[$(date '+%F %T')] SVG unavailable; submitting local IPQuality report" >> "$LOG_FILE"
-  jq -n --arg id "$SERVER_ID" --arg secret "$SECRET" \
-    --rawfile report_text "$LOCAL_REPORT" --argjson tested_at "$TESTED_AT" \
-    '{id:$id,secret:$secret,report_text:$report_text,tested_at:$tested_at}' > "$PAYLOAD_FILE"
+  echo "[$(date '+%F %T')] ERROR: neither a report URL nor a complete local IPQuality report (exit=$TEST_RC)" >> "$LOG_FILE"
+  exit 1
 fi
 
 if curl -fsS --connect-timeout 15 --max-time 60 \
@@ -208,6 +209,7 @@ if curl -fsS --connect-timeout 15 --max-time 60 \
   cat "$RESPONSE_FILE" >> "$LOG_FILE"
   echo >> "$LOG_FILE"
   REPORT_URL="$(jq -r '.report_url' "$RESPONSE_FILE")"
+  MODE="$(jq -r '.report_mode // "external"' "$RESPONSE_FILE")"
   echo "[$(date '+%F %T')] uploaded: $REPORT_URL ($MODE)" >> "$LOG_FILE"
   if [ "$SCHEDULED" -eq 1 ]; then
     printf '%s\n' "$BJ_STAMP" > "$LAST_RUN_FILE"
