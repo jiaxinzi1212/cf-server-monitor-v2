@@ -114,8 +114,8 @@
       :format-loss-value="formatLossValue"
       :is-ping-valid="isPingValid"
     />
-    <div v-if="server.nq_url" class="nq-report-row">
-      <span
+    <div v-if="server.nq_url || server.tq_url" class="nq-report-row">
+      <span v-if="server.nq_url"
         class="nq-report-link"
         role="link"
         tabindex="0"
@@ -126,6 +126,18 @@
       >
         <span class="nq-report-mark">N</span>
         <span>NQ</span>
+      </span>
+      <span v-if="server.tq_url"
+        class="nq-report-link tq-report-link"
+        role="link"
+        tabindex="0"
+        :title="tcpQualityTitle"
+        @click.stop.prevent="openTcpQuality"
+        @keydown.enter.stop.prevent="openTcpQuality"
+        @keydown.space.stop.prevent="openTcpQuality"
+      >
+        <span class="nq-report-mark">T</span>
+        <span>TQ</span>
       </span>
     </div>
   </router-link>
@@ -151,6 +163,22 @@ const props = defineProps({
     default: ''
   }
 })
+
+const tcpQualityTitle = computed(() => {
+  const timestamp = Number(props.server?.tq_updated_at || 0)
+  return timestamp ? 'TcpQuality · ' + new Date(timestamp).toLocaleString() : '打开最新 TcpQuality 报告'
+})
+
+function openTcpQuality() {
+  const id = String(props.server?.id || '')
+  const localPath = '/api/tq-open?id=' + encodeURIComponent(id)
+  if (!id || String(props.server?.tq_url || '') !== localPath) return
+  try {
+    const base = new URL(props.server?.source || window.location.origin, window.location.origin)
+    if (!['http:', 'https:'].includes(base.protocol)) return
+    window.open(new URL(localPath, base).href, '_blank', 'noopener,noreferrer')
+  } catch (_) { /* Ignore malformed source addresses. */ }
+}
 
 const nodeQualityTitle = computed(() => {
   const timestamp = Number(props.server?.nq_updated_at || 0)
@@ -217,6 +245,7 @@ const {
 .nq-report-row {
   display: flex;
   align-items: center;
+  gap: 6px;
   margin-top: 8px;
 }
 
@@ -255,5 +284,17 @@ const {
   color: white;
   font-size: 9px;
   font-weight: 800;
+}
+.tq-report-link {
+  border-color: rgba(56, 189, 248, 0.45);
+  background: rgba(56, 189, 248, 0.06);
+}
+.tq-report-link:hover,
+.tq-report-link:focus-visible {
+  border-color: rgba(56, 189, 248, 0.85);
+  background: rgba(56, 189, 248, 0.13);
+}
+.tq-report-link .nq-report-mark {
+  background: #0284c7;
 }
 </style>
