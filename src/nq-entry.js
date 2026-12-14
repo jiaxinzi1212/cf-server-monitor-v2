@@ -1,7 +1,7 @@
 import app, { MetricsBroadcaster as BaseMetricsBroadcaster } from './index.js'
 import { loadSiteSettings } from './utils/settings.js'
 import { checkAuth } from './middleware/auth.js'
-import { LOCAL_IP_REPORT, normalizeLocalReport, localReportPath, readReportJson, localReportResponse, ensureReportTextColumn } from './utils/nq-local-report.js'
+import { LOCAL_IP_REPORT, normalizeLocalReport, localReportPath, externalReportUrl, readReportJson, localReportResponse, ensureReportTextColumn } from './utils/nq-local-report.js'
 
 // Wrangler 需要在 Worker 入口文件中直接看到 Durable Object class。
 export class MetricsBroadcaster extends BaseMetricsBroadcaster {}
@@ -208,15 +208,6 @@ function jsonResponse(data, status = 200, headers = {}) {
   })
 }
 
-function normalizeReportUrl(value) {
-  const url = String(value || '').trim()
-  const isNodeQuality = /^https:\/\/(?:www\.)?nodequality\.com\/r\/[A-Za-z0-9_-]+\/?$/i.test(url)
-  const isIpQuality = /^https:\/\/report\.check\.place\/ip\/[A-Za-z0-9_-]+\.svg\/?$/i.test(url)
-  if (!isNodeQuality && !isIpQuality) {
-    return ''
-  }
-  return url.replace(/\/$/, '')
-}
 function nqRedirect(url) {
   return new Response(null, {
     status: 302,
@@ -308,7 +299,7 @@ async function handleNodeQualityOpen(request, env) {
   }
 
   if (report.report_url === LOCAL_IP_REPORT) return localReportResponse(report, server.name)
-  const reportUrl = normalizeReportUrl(report.report_url)
+  const reportUrl = externalReportUrl(report.report_url)
 
   if (!reportUrl) {
     return nqExpiredResponse()
@@ -319,7 +310,8 @@ async function handleNodeQualityOpen(request, env) {
 function normalizeTestedAt(value) {
   const number = Number(value)
   if (!Number.isFinite(number) || number <= 0) return Date.now()
-  return number < 10_000_000_000 ? Math.trunc(number * 1000) : Math.trunc(number)
+  const ms = number < 10_000_000_000 ? Math.trunc(number * 1000) : Math.trunc(number)
+  return Number.isFinite(new Date(ms).getTime()) ? ms : Date.now()
 }
 
 async function handleNodeQualityReport(request, env) {
@@ -333,7 +325,7 @@ async function handleNodeQualityReport(request, env) {
 
   const serverId = String(body?.id || '').trim()
   const secret = String(body?.secret || '')
-  const externalUrl = normalizeReportUrl(body?.report_url || body?.url)
+  const externalUrl = externalReportUrl(body?.report_url || body?.url)
   const reportText = normalizeLocalReport(body?.report_text)
   const reportUrl = externalUrl || (reportText ? LOCAL_IP_REPORT : '')
   const testedAt = normalizeTestedAt(body?.tested_at)
