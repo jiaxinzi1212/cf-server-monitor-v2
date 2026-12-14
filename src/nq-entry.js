@@ -1,6 +1,7 @@
 import app, { MetricsBroadcaster as BaseMetricsBroadcaster } from './index.js'
 import { loadSiteSettings } from './utils/settings.js'
 import { checkAuth } from './middleware/auth.js'
+import { parseGuangdongTqReport, tqExternalUrl, tqReportPath, tqLocalResponse, storeTqReport, latestTqReport, getLatestTqReports } from './utils/tq-report.js'
 import { LOCAL_IP_REPORT, LOCAL_NQ_REPORT, normalizeLocalReport, selectReportStorage, localReportPath, externalReportUrl, readReportJson, localReportResponse, ensureReportTextColumn } from './utils/nq-local-report.js'
 
 // Wrangler 需要在 Worker 入口文件中直接看到 Durable Object class。
@@ -11,6 +12,7 @@ let nqSchemaReady = false
 const NQ_RUNTIME_SCRIPT = `<script data-cfsm-nq-runtime>
 (() => {
   const BUTTON_CLASS = 'cfsm-nq-button'
+  const TQ_BUTTON_CLASS = 'cfsm-tq-button'
   const ROW_CLASS = 'cfsm-nq-row'
   let nqServers = []
   let renderQueued = false
@@ -24,15 +26,15 @@ const NQ_RUNTIME_SCRIPT = `<script data-cfsm-nq-runtime>
     return nqServers.find(server => headerText.includes(text(server.name))) || null
   }
 
-  function makeButton(server) {
+  function makeButton(server, tq = false) {
     const link = document.createElement('a')
-    link.className = BUTTON_CLASS
-    link.href = '/api/nq-open?id=' + encodeURIComponent(server.id)
+    link.className = tq ? TQ_BUTTON_CLASS : BUTTON_CLASS
+    link.href = (tq ? '/api/tq-open?id=' : '/api/nq-open?id=') + encodeURIComponent(server.id)
     link.target = '_blank'
     link.rel = 'noopener noreferrer'
-    link.title = server.nq_updated_at
-      ? 'NodeQuality · ' + new Date(Number(server.nq_updated_at)).toLocaleString()
-      : 'NodeQuality'
+    const timestamp = tq ? server.tq_updated_at : server.nq_updated_at
+    const name = tq ? 'TcpQuality' : 'NodeQuality'
+    link.title = timestamp ? name + ' · ' + new Date(Number(timestamp)).toLocaleString() : name
     link.style.cssText = [
       'display:inline-flex',
       'align-items:center',
@@ -51,11 +53,11 @@ const NQ_RUNTIME_SCRIPT = `<script data-cfsm-nq-runtime>
     ].join(';')
 
     const icon = document.createElement('span')
-    icon.textContent = 'N'
-    icon.style.cssText = 'font-weight:800;color:#10b981;font-size:12px'
+    icon.textContent = tq ? 'T' : 'N'
+    icon.style.cssText = 'font-weight:800;color:' + (tq ? '#38bdf8' : '#10b981') + ';font-size:12px'
 
     const label = document.createElement('span')
-    label.textContent = 'NQ'
+    label.textContent = tq ? 'TQ' : 'NQ'
 
     link.append(icon, label)
     link.addEventListener('click', event => event.stopPropagation())
@@ -77,7 +79,7 @@ const NQ_RUNTIME_SCRIPT = `<script data-cfsm-nq-runtime>
       if (!row) {
         row = document.createElement('div')
         row.className = ROW_CLASS
-        row.style.cssText = 'display:flex;align-items:center;justify-content:flex-start;margin-top:8px;min-height:22px'
+        row.style.cssText = 'display:flex;align-items:center;justify-content:flex-start;gap:6px;margin-top:8px;min-height:22px'
 
         // Emerald 的 CardX：第 1 个子元素是 header，第 2 个子元素是 content。
         // 放进 content 尾部，可以稳定显示在延迟/丢包色带下方。
@@ -85,15 +87,23 @@ const NQ_RUNTIME_SCRIPT = `<script data-cfsm-nq-runtime>
         content.appendChild(row)
       }
 
-      let button = row.querySelector('.' + BUTTON_CLASS)
-      if (!button) {
-        button = makeButton(server)
-        row.appendChild(button)
-      } else {
-       button.href = '/api/nq-open?id=' + encodeURIComponent(server.id)
-        button.title = server.nq_updated_at
-          ? 'NodeQuality · ' + new Date(Number(server.nq_updated_at)).toLocaleString()
-          : 'NodeQuality'
+      for (const tq of [false, true]) {
+        const cls = tq ? TQ_BUTTON_CLASS : BUTTON_CLASS
+        const report = tq ? server.tq_url : server.nq_url
+        let button = row.querySelector('.' + cls)
+        if (!report) {
+          button?.remove()
+          continue
+        }
+        if (!button) {
+          button = makeButton(server, tq)
+          row.appendChild(button)
+        } else {
+          button.href = (tq ? '/api/tq-open?id=' : '/api/nq-open?id=') + encodeURIComponent(server.id)
+          const timestamp = tq ? server.tq_updated_at : server.nq_updated_at
+          const name = tq ? 'TcpQuality' : 'NodeQuality'
+          button.title = timestamp ? name + ' · ' + new Date(Number(timestamp)).toLocaleString() : name
+        }
       }
     }
   }
@@ -116,7 +126,7 @@ const NQ_RUNTIME_SCRIPT = `<script data-cfsm-nq-runtime>
       if (!response.ok) return
       const data = await response.json()
       nqServers = (Array.isArray(data?.servers) ? data.servers : [])
-        .filter(server => server && server.nq_url && server.name)
+        .filter(server => server && (server.nq_url || server.tq_url) && server.name)
         .sort((a, b) => text(b.name).length - text(a.name).length)
       queueRender()
     } catch (_) {
@@ -376,6 +386,42 @@ async function handleNodeQualityReport(request, env) {
   })
 }
 
+async function handleTcpQualityOpen(request, env) {
+  const id = String(new URL(request.url).searchParams.get('id') || '').trim()
+  if (!id) return jsonResponse({error:'Missing server id'},400)
+  const sys = await loadSiteSettings(env.DB)
+  const isLoggedIn = await checkAuth(request, env, sys)
+  if (sys.is_public !== 'true' && !isLoggedIn) return jsonResponse({error:'Unauthorized'},401)
+  const server = await env.DB.prepare('SELECT id, name, is_hidden FROM servers WHERE id = ? LIMIT 1').bind(id).first()
+  if (!server || (!isLoggedIn && Number(server.is_hidden) === 1)) return jsonResponse({error:'Server not found'},404)
+  const report = await latestTqReport(env.DB,id)
+  if (report && parseGuangdongTqReport(report.report_text)) return tqLocalResponse(report,server.name)
+  const backup = tqExternalUrl(report?.report_url)
+  return backup ? nqRedirect(backup) : jsonResponse({error:'TQ report unavailable'},404)
+}
+
+async function handleTcpQualityReport(request, env) {
+  let body
+  try {
+    body = await readReportJson(request)
+  } catch(error) {
+    return error instanceof RangeError
+      ? jsonResponse({error:'Report request too large'},413)
+      : jsonResponse({error:'Invalid JSON'},400)
+  }
+  const id = String(body?.id || '').trim()
+  if (!id) return jsonResponse({error:'Missing server id'},400)
+  if (!env.API_SECRET || String(body?.secret || '') !== env.API_SECRET) return jsonResponse({error:'Invalid secret'},401)
+  const parsed = parseGuangdongTqReport(body?.report_text)
+  const backup = tqExternalUrl(body?.report_url)
+  if (!parsed) return jsonResponse({error:'Invalid or incomplete Guangdong three-carrier TQ table'},400)
+  const server = await env.DB.prepare('SELECT id, name FROM servers WHERE id = ? LIMIT 1').bind(id).first()
+  if (!server) return jsonResponse({error:'Server not found'},404)
+  const testedAt = normalizeTestedAt(body?.tested_at)
+  await storeTqReport(env.DB,id,parsed,backup,testedAt)
+  return jsonResponse({success:true,id,name:server.name || '',report_url:tqReportPath(id),report_mode:'local',tested_at:testedAt})
+}
+
 async function getLatestReports(db) {
   await ensureNodeQualitySchema(db)
 
@@ -424,11 +470,25 @@ async function enrichDashboardResponse(response, env, path) {
   }
 
   const reports = await getLatestReports(env.DB)
+  let tqReports = new Map()
+  try {
+    tqReports = await getLatestTqReports(env.DB)
+  } catch (error) {
+    // An isolated TQ storage error must not break existing NQ/CF dashboard.
+    console.warn('[TcpQuality] failed to enrich dashboard:', error?.message || error)
+  }
+  const attach = server => {
+    attachLatestReport(server, reports)
+    if (server && typeof server === 'object') {
+      const report = tqReports.get(String(server.id))
+      if (report) Object.assign(server, report)
+    }
+  }
 
   if (path === '/api/servers' && Array.isArray(data?.servers)) {
-    data.servers.forEach(server => attachLatestReport(server, reports))
+    data.servers.forEach(attach)
   } else if (path === '/api/server' && data && typeof data === 'object') {
-    attachLatestReport(data, reports)
+    attach(data)
   } else {
     return response
   }
@@ -453,6 +513,13 @@ export default {
     }
     if (request.method === 'POST' && url.pathname === '/api/nq-report') {
       return handleNodeQualityReport(request, env)
+    }
+
+    if (request.method === 'GET' && url.pathname === '/api/tq-open') {
+      return handleTcpQualityOpen(request, env)
+    }
+    if (request.method === 'POST' && url.pathname === '/api/tq-report') {
+      return handleTcpQualityReport(request, env)
     }
 
     let response = await app.fetch(request, env, ctx)
