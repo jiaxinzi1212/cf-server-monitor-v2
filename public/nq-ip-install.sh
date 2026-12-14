@@ -2,6 +2,12 @@
 set -euo pipefail
 
 export HOME="${HOME:-/root}"
+RUNNER_ONLY=0
+case "${1:-}" in
+  --runner-only) RUNNER_ONLY=1 ;;
+  "") ;;
+  *) echo "[ERROR] Unsupported option: $1" >&2; exit 1 ;;
+esac
 RUNNER=/usr/local/bin/cfsm-nodequality
 CRON_FILE=/etc/crontabs/root
 LOCAL_START=/etc/local.d/cfsm-crond.start
@@ -38,9 +44,29 @@ if [ -z "$PROBE_CONFIG" ]; then
   exit 1
 fi
 
-cat > "$RUNNER" <<'RUNNER_EOF'
+# Only replace a compatible installed IPQuality runner during an in-place upgrade.
+if [ -L "$RUNNER" ]; then
+  echo "[ERROR] Refusing to replace a symbolic link" >&2
+  exit 1
+fi
+if [ "$RUNNER_ONLY" -eq 1 ] && { [ ! -f "$RUNNER" ] || ! grep -q 'IPQuality-only test started' "$RUNNER"; }; then
+  echo "[ERROR] No compatible installed IPQuality runner; use the appropriate full installer" >&2
+  exit 1
+fi
+INSTALL_LOCK=/tmp/cfsm-nodequality.lock
+if ! mkdir "$INSTALL_LOCK" 2>/dev/null; then
+  echo "[ERROR] A test or installer is already running" >&2
+  exit 1
+fi
+RUNNER_TMP=""
+trap 'if [ -n "$RUNNER_TMP" ]; then rm -f "$RUNNER_TMP"; fi; rmdir "$INSTALL_LOCK" 2>/dev/null || true' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+RUNNER_TMP=$(mktemp "$RUNNER.new.XXXXXX")
+cat > "$RUNNER_TMP" <<'RUNNER_EOF'
 #!/usr/bin/env bash
 set -u
+umask 077
 export HOME="${HOME:-/root}"
 
 LOG_FILE=/var/log/cfsm-nodequality.log
@@ -120,6 +146,9 @@ BASE_URL="${BASE_URL%/update}"
 REPORT_ENDPOINT="${BASE_URL}/api/nq-report"
 IP_SCRIPT="$TMP_DIR/ip.sh"
 TMP_OUTPUT="$TMP_DIR/ipquality.log"
+LOCAL_REPORT="$TMP_DIR/report.txt"
+PAYLOAD_FILE="$TMP_DIR/payload.json"
+RESPONSE_FILE="$TMP_DIR/response.json"
 
 {
   echo
@@ -136,40 +165,74 @@ if ! curl -fL --retry 3 --connect-timeout 15 --max-time 90 \
 fi
 
 set +e
-HOME=/root bash "$IP_SCRIPT" -4 -y > "$TMP_OUTPUT" 2>&1
+HOME=/root bash "$IP_SCRIPT" -4 -y -o "$LOCAL_REPORT" > "$TMP_OUTPUT" 2>&1
 TEST_RC=$?
 set -e
 
 cat "$TMP_OUTPUT" >> "$LOG_FILE"
-REPORT_URL="$(grep -Eo 'https://Report\.Check\.Place/ip/[A-Za-z0-9_-]+\.svg' "$TMP_OUTPUT" | tail -n 1 || true)"
+REPORT_URL="$(grep -Eio 'https://report\.check\.place/ip/[A-Za-z0-9_-]+\.svg' "$TMP_OUTPUT" | tail -n 1 || true)"
+TESTED_AT="$(date +%s)"
 
-if [ -z "$REPORT_URL" ]; then
-  echo "[$(date '+%F %T')] ERROR: IPQuality report URL not found (exit=$TEST_RC)" >> "$LOG_FILE"
+if ! command -v jq >/dev/null 2>&1; then
+  echo "[$(date '+%F %T')] ERROR: jq unavailable after IPQuality test" >> "$LOG_FILE"
   exit 1
 fi
 
-TESTED_AT="$(date +%s)"
-PAYLOAD="$(printf '{\"id\":\"%s\",\"secret\":\"%s\",\"report_url\":\"%s\",\"tested_at\":%s}' \
-  "$SERVER_ID" "$SECRET" "$REPORT_URL" "$TESTED_AT")"
+# Retain a valid legacy URL. If it is unavailable, upload the actual saved report.
+# -o .txt contains only the report, not ads or progress output.
+if [ -n "$REPORT_URL" ]; then
+  MODE=external
+  jq -n --arg id "$SERVER_ID" --arg secret "$SECRET" \
+    --arg report_url "$REPORT_URL" --argjson tested_at "$TESTED_AT" \
+    '{id:$id,secret:$secret,report_url:$report_url,tested_at:$tested_at}' > "$PAYLOAD_FILE"
+else
+  MODE=local
+  if [ ! -s "$LOCAL_REPORT" ] ||
+     ! grep -Eiq 'IP质量体检报告|IP QUALITY CHECK REPORT' "$LOCAL_REPORT" ||
+     ! grep -Eiq '黑名单检测|BLACKLIST' "$LOCAL_REPORT" ||
+     [ "$(wc -c < "$LOCAL_REPORT")" -gt 32768 ]; then
+    echo "[$(date '+%F %T')] ERROR: neither a report URL nor a complete local IPQuality report (exit=$TEST_RC)" >> "$LOG_FILE"
+    exit 1
+  fi
+  echo "[$(date '+%F %T')] SVG unavailable; submitting local IPQuality report" >> "$LOG_FILE"
+  jq -n --arg id "$SERVER_ID" --arg secret "$SECRET" \
+    --rawfile report_text "$LOCAL_REPORT" --argjson tested_at "$TESTED_AT" \
+    '{id:$id,secret:$secret,report_text:$report_text,tested_at:$tested_at}' > "$PAYLOAD_FILE"
+fi
 
-if curl -fsS --retry 3 --connect-timeout 15 \
+if curl -fsS --connect-timeout 15 --max-time 60 \
   -X POST "$REPORT_ENDPOINT" \
   -H 'Content-Type: application/json' \
-  --data "$PAYLOAD" >> "$LOG_FILE" 2>&1; then
+  --data-binary "@$PAYLOAD_FILE" -o "$RESPONSE_FILE" 2>> "$LOG_FILE" &&
+  jq -e '.success == true and (.report_url | type == "string" and length > 0)' "$RESPONSE_FILE" >/dev/null 2>&1; then
+  cat "$RESPONSE_FILE" >> "$LOG_FILE"
   echo >> "$LOG_FILE"
-  echo "[$(date '+%F %T')] uploaded: $REPORT_URL" >> "$LOG_FILE"
+  REPORT_URL="$(jq -r '.report_url' "$RESPONSE_FILE")"
+  echo "[$(date '+%F %T')] uploaded: $REPORT_URL ($MODE)" >> "$LOG_FILE"
   if [ "$SCHEDULED" -eq 1 ]; then
     printf '%s\n' "$BJ_STAMP" > "$LAST_RUN_FILE"
   fi
   printf '%s\n' "$REPORT_URL"
 else
-  echo >> "$LOG_FILE"
-  echo "[$(date '+%F %T')] ERROR: failed to upload report to $REPORT_ENDPOINT" >> "$LOG_FILE"
+  echo "[$(date '+%F %T')] ERROR: failed to upload $MODE report to $REPORT_ENDPOINT" >> "$LOG_FILE"
   exit 1
 fi
 RUNNER_EOF
 
-chmod 700 "$RUNNER"
+bash -n "$RUNNER_TMP"
+chmod 700 "$RUNNER_TMP"
+if [ -f "$RUNNER" ]; then
+  mkdir -p -m 700 /root/cfsm-nodequality-backups
+  BACKUP=$(mktemp -d /root/cfsm-nodequality-backups/local-report.XXXXXX)
+  cp -p "$RUNNER" "$BACKUP/cfsm-nodequality"
+  echo "[INFO] Backup: $BACKUP/cfsm-nodequality"
+fi
+mv -f "$RUNNER_TMP" "$RUNNER"
+RUNNER_TMP=""
+if [ "$RUNNER_ONLY" -eq 1 ]; then
+  echo "[OK] Existing IPQuality runner updated; schedule and CF agent unchanged."
+  exit 0
+fi
 
 mkdir -p /etc/crontabs
 [ -f "$CRON_FILE" ] || touch "$CRON_FILE"
@@ -177,29 +240,22 @@ sed -i '/# CFSM_NODEQUALITY$/d;/cfsm-nodequality --scheduled/d' "$CRON_FILE" 2>/
 printf '%s\n' "*/5 * * * * $RUNNER --scheduled # CFSM_NODEQUALITY" >> "$CRON_FILE"
 chmod 600 "$CRON_FILE" 2>/dev/null || true
 
+# OpenRC owns crond where available; do not start a duplicate daemon.
 if command -v rc-update >/dev/null 2>&1; then
   rc-update add crond default >/dev/null 2>&1 || true
 fi
 if command -v rc-service >/dev/null 2>&1; then
-  rc-service crond start >/dev/null 2>&1 || true
-fi
-sleep 1
-
-if ! ps 2>/dev/null | grep -q '[c]rond'; then
-  if [ -x /usr/sbin/crond ]; then
-    /usr/sbin/crond -b -l 8 -L /var/log/crond.log -c /var/spool/cron/crontabs || true
+  if ! pidof crond >/dev/null 2>&1; then
+    rc-service crond start || true
+    sleep 2
   fi
-fi
-
-if command -v rc-update >/dev/null 2>&1 && [ -d /etc/local.d ]; then
-  cat > "$LOCAL_START" <<'EOF'
-#!/bin/sh
-if ! ps 2>/dev/null | grep -q '[c]rond'; then
-  /usr/sbin/crond -b -l 8 -L /var/log/crond.log -c /var/spool/cron/crontabs
-fi
-EOF
-  chmod +x "$LOCAL_START"
-  rc-update add local default >/dev/null 2>&1 || true
+  if ! pidof crond >/dev/null 2>&1; then
+    echo "[WARN] OpenRC crond has no running process; check rc-service crond status" >&2
+  fi
+else
+  if ! pidof crond >/dev/null 2>&1 && [ -x /usr/sbin/crond ]; then
+    /usr/sbin/crond -b -l 8 -L /var/log/crond.log -c /etc/crontabs || true
+  fi
 fi
 
 echo "[OK] IPQuality-only NQ 定时任务已安装（Alpine/BusyBox cron）"
