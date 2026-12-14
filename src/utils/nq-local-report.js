@@ -68,8 +68,8 @@ function statusClass(value, context = '') {
   const text = String(value).trim()
   if (/^(?:否|家宽|原生(?:IP)?|解锁|unlocked|no|residential|native|极低风险|低风险)$/i.test(text)) return 'good'
   if (/^(?:是|高风险|极高风险|屏蔽|封锁|失败|未解锁|blocked|failed|yes)$/i.test(text)) return 'bad'
-  if (/^(?:中风险|受约束|仅IPv4|仅IPv6|阻断|不可达|restricted|limited)$/i.test(text)) return 'warn'
-  if (/^(?:无|N\/A|null|unknown|—|\[\])$/i.test(text)) return 'muted'
+  if (/^(?:中风险|受约束|阻断|不可达|restricted|limited)$/i.test(text)) return 'warn'
+  if (/^(?:无|仅IPv4|仅IPv6|N\/A|null|unknown|—|\[\])$/i.test(text)) return 'muted'
   return ''
 }
 
@@ -138,30 +138,83 @@ function mediaTable(pairs) {
   ).join('') + '</div>'
 }
 
-function reportSections(text) {
-  const lines = text.split('\n').map(line => line.trimEnd()).filter(line => line.trim())
-  const sections = []
-  let current = null
-  for (const line of lines) {
-    const label = line.trim()
-    if (/^(?:[一二三四五六七八九十]+、|\d+[.、]\s*)/.test(label)) {
-      current = {heading: label, lines: []}
-      sections.push(current)
-    } else if (current && !/^[#=]{8,}$/.test(label) &&
-      !/^(?:今日IP检测量|Today's IP|Total IP)/i.test(label)) {
-      current.lines.push(line)
-    }
+// Reconstruct the classic IPQuality ANSI palette from stored plain text.
+function renderRiskLegend(value) {
+  const tokens = value.trim().split(/\s+/)
+  if (tokens.join(' ') !== '极低 低 中等 高 极高') return escapeHtml(value)
+  return ' <span class="risk-scale">' + tokens.map((token, i) =>
+    '<span class="risk-level risk-' + i + '">' + escapeHtml(token) + '</span>'
+  ).join('') + '</span>'
+}
+
+function renderBlacklist(value) {
+  return escapeHtml(value).replace(/(有效|正常|已标记|黑名单)(\s*)(\d+)/g, (whole, label, space, count) => {
+    const cls = {'有效':'field','正常':'good','已标记':'warn','黑名单':'bad'}[label]
+    return '<span class="' + cls + '">' + label + space + '<b>' + count + '</b></span>'
+  })
+}
+
+function renderLine(line, section = 0) {
+  const clean = line.trim()
+  if (/^[#=]{8,}$/.test(clean)) return '<div class="terminal-line divider-line">' + escapeHtml(clean) + '</div>'
+  if (/^(?:IP质量体检报告|IP QUALITY CHECK REPORT)/i.test(clean)) {
+    const title = clean.match(/^(.*?[:：])\s*(.+)$/)
+    return '<div class="terminal-line report-banner">' + (title
+      ? escapeHtml(title[1]) + ' <span class="ip">' + escapeHtml(title[2]) + '</span>'
+      : escapeHtml(clean)) + '</div>'
   }
-  return sections
+  if (/^(?:https:\/\/github\.com\/|bash\s|报告时间[:：]|Report time[:：])/i.test(clean)) {
+    return '<div class="terminal-line report-meta">' + escapeHtml(clean) + '</div>'
+  }
+  if (/^(?:今日IP检测量|Today's IP|Total IP)/i.test(clean)) {
+    return '<div class="terminal-line report-footer">' + escapeHtml(clean) + '</div>'
+  }
+  const field = line.match(/^(\s*[^:：]{1,40}[:：])([^\r\n]*)$/)
+  if (!field) return '<div class="terminal-line">' + colored(line) + '</div>'
+  const label = field[1].trim().replace(/[:：]$/, '')
+  const value = field[2]
+  let data
+  if (section === 3 && label === '风险等级') data = renderRiskLegend(value)
+  else if (section === 6 && /黑名单数据库/.test(label)) data = renderBlacklist(value)
+  else if (section === 6 && /阻断|不可达|屏蔽|blocked|unreachable/i.test(value)) data = '<span class="bad">' + escapeHtml(value) + '</span>'
+  else if (section === 1 && !/^(?:IP类型|IP type)$/i.test(label)) data = '<span class="base-value">' + escapeHtml(value) + '</span>'
+  else if (/^(?:数据库|库|Database|DB)$/i.test(label)) data = '<span class="db-name">' + escapeHtml(value) + '</span>'
+  else if (label === '地区' && section === 4) data = '<span class="region">' + escapeHtml(value) + '</span>'
+  else if (section === 5 && label === '服务商') data = '<span class="db-name">' + escapeHtml(value) + '</span>'
+  else data = colored(value)
+  // Preserve original whitespace and labels so the fixed-width columns stay aligned.
+  return '<div class="terminal-line"><span class="field">' + escapeHtml(field[1]) + '</span>' + data + '</div>'
 }
 
 function renderCompactReport(text) {
-  const sections = reportSections(text)
-  if (!sections.length) return '<pre class="data">' + colored(text.replace(/\n{2,}/g, '\n')) + '</pre>'
-  return sections.map(section => {
-    const pairs = /^(?:五、|5[.、])/.test(section.heading) ? mediaPairs(section.lines.map(line => line.trim())) : null
-    const content = pairs ? mediaTable(pairs) : '<pre class="data">' + section.lines.map(line => colored(line)).join('\n') + '</pre>'
-    return '<section><h2>' + escapeHtml(section.heading) + '</h2>' + content + '</section>'
+  const lines = text.split('\n').map(line => line.trimEnd()).filter(line => line.trim())
+  const blocks = []
+  let current = {heading: '', number: 0, lines: []}
+  const flush = () => {
+    if (current.heading || current.lines.length) blocks.push(current)
+  }
+  for (const line of lines) {
+    const label = line.trim()
+    const heading = label.match(/^(?:([一二三四五六七八九十]+)、|(\d+)[.、]\s*)/)
+    if (heading) {
+      flush()
+      current = {heading: label, number: heading[1] ? '一二三四五六七八九十'.indexOf(heading[1]) + 1 : Number(heading[2]), lines: []}
+    } else if (current.heading && (/^[#=]{8,}$/.test(label) || /^(?:IP质量体检报告|IP QUALITY CHECK REPORT)/i.test(label))) {
+      // Keep the original report header, footer and any following IPv6 report.
+      flush()
+      current = {heading: '', number: 0, lines: [line]}
+    } else {
+      current.lines.push(line)
+    }
+  }
+  flush()
+  return blocks.map(block => {
+    const pairs = block.number === 5 ? mediaPairs(block.lines.map(line => line.trim())) : null
+    const content = pairs ? mediaTable(pairs) : '<div class="data">' +
+      block.lines.map(line => renderLine(line, block.number)).join('') + '</div>'
+    return block.heading
+      ? '<section class="section-' + block.number + '"><h2>' + escapeHtml(block.heading) + '</h2>' + content + '</section>'
+      : content
   }).join('')
 }
 
@@ -170,8 +223,6 @@ export function localReportResponse(report, serverName) {
   if (!text) return new Response('Report unavailable', { status: 404, headers: { 'Cache-Control': 'no-store' } })
   const lite = /(?:IP质量体检报告|IP QUALITY CHECK REPORT)\s*\(Lite\)/i.test(text)
   const title = lite ? 'IPQuality Lite · 本地报告' : 'IPQuality · 本地报告'
-  const ip = text.match(/(?:IP质量体检报告|IP QUALITY CHECK REPORT)\s*(?:\(Lite\))?\s*[:：]\s*([^\r\n]+)/i)?.[1]?.trim() || ''
-  const originalTime = text.split('\n').find(line => /(?:报告时间|Report time)\s*[:：]/i.test(line))?.trim() || ''
   const time = new Date(Number(report.tested_at))
   const updated = Number.isFinite(time.getTime())
     ? new Intl.DateTimeFormat('zh-CN', {timeZone:'Asia/Shanghai', year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', second:'2-digit', hourCycle:'h23'}).format(time)
@@ -179,25 +230,22 @@ export function localReportResponse(report, serverName) {
   const html = '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">' +
     '<meta name="viewport" content="width=device-width,initial-scale=1"><title>' + escapeHtml(title) + '</title>' +
     '<style>' +
-    ':root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;padding:20px;background:#0d1117;color:#d1d5db;font:13px/1.45 system-ui,sans-serif}' +
-    'main{max-width:900px;margin:auto}.terminal{background:#111820;border:1px solid #303b48;border-radius:9px;padding:17px 20px}' +
-    'header{border-bottom:1px solid #303b48;padding:0 0 10px;margin-bottom:10px}h1{font-size:19px;margin:0 0 4px;color:#f0f6fc;font-weight:650}' +
-    '.meta{font-size:12px;color:#98a6b7;line-height:1.6}.notice{color:#f0c674;font-size:12px;margin-top:4px}.ip{color:#79c0ff;font-weight:600}' +
-    'section{margin:0 0 8px}h2{font:600 13px/1.4 system-ui,sans-serif;color:#79c0ff;margin:0 0 4px;padding:5px 0;border-bottom:1px solid #263442}' +
-    'pre,.media-grid{font:13px/1.42 ui-monospace,SFMono-Regular,Consolas,"Cascadia Mono","Noto Sans Mono CJK SC",monospace}' +
-    'pre{white-space:pre;overflow-x:auto;margin:0;tab-size:4;padding:0 0 2px}.data{color:#d1d5db}' +
-    '.good{color:#7ee787}.bad{color:#ff7b72}.warn{color:#e3b341}.muted{color:#8b949e}.region{color:#79c0ff}.region.muted{color:#8b949e}' +
-    '.media-grid{display:grid;gap:0}.media-pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;border-bottom:1px solid #202b36}' +
-    '.media-pair:last-child{border-bottom:0}.service{display:grid;grid-template-columns:minmax(74px,1.35fr) minmax(48px,1fr) minmax(42px,.8fr) minmax(46px,1fr);gap:6px;align-items:baseline;padding:3px 0}.service b{color:#e6edf3;font-weight:600}.service span{overflow-wrap:anywhere}.method{font-size:12px}' +
-    'details{margin-top:10px;border-top:1px solid #303b48;padding-top:8px}summary{color:#8b949e;cursor:pointer;font-size:12px}details pre{margin-top:6px;color:#b1bac4}' +
-    '@media(max-width:640px){body{padding:8px}.terminal{padding:11px}.media-pair{grid-template-columns:1fr;gap:0;border:0}.service{border-bottom:1px solid #202b36}pre,.media-grid{font-size:12px}h1{font-size:17px}}' +
-    '</style></head><body><main><article class="terminal"><header><h1>' + escapeHtml(title) +
-    (ip ? ' <span class="ip">· ' + escapeHtml(ip) + '</span>' : '') + '</h1><div class="meta">' +
-    escapeHtml(serverName) + ' · ' + escapeHtml(updated) + ' (北京时间) · CF 自主存储</div>' +
-    (originalTime ? '<div class="meta">' + escapeHtml(originalTime) + '</div>' : '') +
+    ':root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;padding:12px;background:#151515;color:#e4e4e4;font:14px/1.2 ui-monospace,Consolas,"Cascadia Mono","Noto Sans Mono CJK SC","Microsoft YaHei Mono",monospace}' +
+    'main{max-width:790px;margin:0 auto}.page-meta{font:12px/1.5 system-ui,sans-serif;margin:0 0 8px;color:#b0b0b0}.page-meta strong{color:#eee}.notice{color:#d8b750}' +
+    '.terminal{background:#1e1e1e;border-radius:5px;padding:18px 22px;overflow-x:auto}.terminal-content{width:max-content;min-width:72ch;max-width:none}' +
+    'section,h2,.data,.terminal-line{margin:0;padding:0}h2{font:inherit;color:#f1f1f1;white-space:pre}section{padding:0}.terminal-line{white-space:pre;min-height:1.2em}' +
+    '.divider-line{color:#c7c7c7}.report-banner,.report-meta{text-align:center;width:72ch;color:#f1f1f1}.report-banner{font-weight:700}.report-meta{font-size:inherit}.report-footer{color:#d9d9d9;font-style:italic}.ip{color:#42c6cf}' +
+    '.field,.db-name{color:#42a5af}.db-name{font-style:italic}.base-value,.region{color:#91ba55}.good{color:#a4cf62}.bad{color:#ff6969}.warn{color:#e8c44c}.muted,.region.muted{color:#999}' +
+    '.section-1 .good,.section-2 .good,.section-5 .service .good{color:#fff;background:#4d8c0e}.section-1 .good,.section-2 .good{padding:0 1ch}.section-3 .good{border-left:3px solid #589c0b}.section-3 .bad{border-left:3px solid #d21616}.section-3 .warn{border-left:3px solid #b89b00}' +
+    '.risk-scale{display:inline-flex;width:48ch;vertical-align:baseline}.risk-level{display:inline-block;flex:1;color:#fff;text-align:center;font-style:italic}.risk-0,.risk-1{background:#508e08}.risk-2{background:#b49a04}.risk-3,.risk-4{background:#c91515}' +
+    '.media-grid{width:72ch}.media-pair{display:grid;grid-template-columns:35ch 35ch;gap:2ch;position:relative}.media-pair:has(.service:nth-child(2))::after{content:"|";position:absolute;left:35.5ch;color:#777}.service{display:grid;grid-template-columns:10ch 8ch 7ch 8ch;gap:0;align-items:baseline;min-height:1.2em}.service b{font-weight:400;font-style:italic;color:#42a5af}.service span{text-align:center;white-space:nowrap;width:max-content;min-width:5ch}.service .good,.service .bad,.service .warn,.service .muted:not(.region){padding:0 .5ch}.service .bad{color:white;background:#c91515}.service .warn{color:#fff;background:#a18400}.service .muted:not(.region){background:#505050;color:#e1e1e1}.service .region{background:none}.service .method:empty{background:none}' +
+    'details{margin:8px 0;color:#aaa;font:12px/1.4 system-ui,sans-serif}summary{cursor:pointer}details pre{font:13px/1.25 ui-monospace,Consolas,monospace;white-space:pre;overflow-x:auto;background:#1e1e1e;padding:10px;color:#ddd}' +
+    '@media(max-width:640px){body{padding:6px}.terminal{padding:12px;font-size:12px}.page-meta{font-size:11px}}' +
+    '</style></head><body><main><div class="page-meta"><strong>' + escapeHtml(title) + '</strong> · ' +
+    escapeHtml(serverName) + ' · ' + escapeHtml(updated) + ' (北京时间) · CF 自主存储' +
     (lite ? '<div class="notice">Lite 模式：部分数据源不可用，仅展示实际检测结果。</div>' : '') +
-    '</header>' + renderCompactReport(text) +
-    '<details><summary>查看完整原始报告</summary><pre>' + escapeHtml(text) + '</pre></details></article></main></body></html>'
+    '</div><article class="terminal"><div class="terminal-content">' + renderCompactReport(text) + '</div></article>' +
+    '<details><summary>查看完整原始报告</summary><pre>' + escapeHtml(text) + '</pre></details></main></body></html>'
   return new Response(html, { headers: {
     'Content-Type': 'text/html; charset=utf-8',
     'Cache-Control': 'no-store',
