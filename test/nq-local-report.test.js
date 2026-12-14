@@ -86,3 +86,68 @@ for (const name of ['nq-ip-install.sh', 'nq-lite-install.sh']) {
     assert.match(runner, /last-scheduled-success/)
   })
 }
+
+
+test('compact local report converts legacy media matrix without inventing services', async () => {
+  const legacy = [
+    'IP质量体检报告(Lite)：190.123.*.*',
+    '报告时间：2026-12-14 11:21:16 CST  脚本版本：v2026-12-12',
+    '一、基础信息（IPinfo 数据库）', '', 'IP类型：    原生IP', '',
+    '二、IP类型属性', '使用类型：     家宽        家宽',
+    '三、风险评分', 'DB-IP：     |低风险',
+    '四、风险因子', '代理：    否      是      无',
+    '五、流媒体及AI服务解锁检测',
+    '服务商：  TikTok   Disney+  Netflix Youtube  AmazonPV Reddit ChatGPT',
+    '状态：     解锁     解锁     解锁     解锁     解锁    受约束    解锁',
+    '地区：     [MX]     [MX]     []       [MX]     [MX]     [MX]    [MX]',
+    '方式：     原生     原生     原生     原生     原生     原生    原生',
+    '六、邮局连通性及黑名单检测',
+    '本地25端口出站：阻断', 'IP地址黑名单数据库： 有效 423 正常 415 已标记 8 黑名单 0'
+  ].join('\n')
+  const html = await localReportResponse({report_text:legacy,tested_at:1797218645000}, '墨西哥-家宽').text()
+  const compact = html.split('<details>')[0]
+  assert.equal((compact.match(/<h2>/g) || []).length, 6)
+  assert.equal((compact.match(/<div class="service">/g) || []).length, 7)
+  assert.equal((compact.match(/<div class="media-pair">/g) || []).length, 4)
+  assert.match(compact, /<b>Netflix<\/b><span class="good">解锁<\/span><span class="region muted">\[\]<\/span>/)
+  assert.match(compact, /<b>Reddit<\/b><span class="warn">受约束<\/span>/)
+  assert.match(compact, /<span class="good">家宽<\/span>/)
+  assert.doesNotMatch(compact, /<b>(?:IGAudio|Meta|Spotify)<\/b>/)
+  assert.match(compact, /Lite 模式：部分数据源不可用/)
+  assert.match(compact, /北京时间/)
+  assert.match(html, /查看完整原始报告/)
+})
+
+test('optimized IPQuality report keeps the five paired rows and actual states', async () => {
+  const optimized = [
+    'IP质量体检报告：219.62.*.*',
+    '一、基础信息（Maxmind 数据库）','组织： SoftBank Corp.',
+    '五、流媒体及AI服务解锁检测',
+    'TikTok     解锁    [JP]    原生    |   ChatGPT    解锁    [JP]    原生',
+    'Disney+    解锁    [JP]    原生    |   Reddit     失败',
+    'Netflix    解锁    [JP]    原生    |   IGAudio    解锁    [JP]    原生',
+    'Youtube    解锁    [JP]    原生    |   Meta       屏蔽',
+    'AmazonPV   仅IPv4                   |   Spotify    解锁    [JP]    原生',
+    '六、邮局连通性及黑名单检测','黑名单 0'
+  ].join('\n')
+  const html = await localReportResponse({report_text:optimized,tested_at:1797218645000}, '日本-家宽').text()
+  const compact = html.split('<details>')[0]
+  assert.equal((compact.match(/<div class="media-pair">/g) || []).length, 5)
+  assert.equal((compact.match(/<div class="service">/g) || []).length, 10)
+  assert.match(compact, /<b>Reddit<\/b><span class="bad">失败<\/span><span class="region muted">—<\/span>/)
+  assert.match(compact, /<b>Meta<\/b><span class="bad">屏蔽<\/span>/)
+  assert.match(compact, /<b>AmazonPV<\/b><span class="warn">仅IPv4<\/span>/)
+})
+
+test('ambiguous legacy columns retain original text rather than assign the wrong region', async () => {
+  const text = [
+    'IP质量体检报告：190.123.*.*','五、流媒体及AI服务解锁检测',
+    '服务商： TikTok Netflix Youtube','状态： 解锁 解锁 解锁',
+    '地区： [MX]     [US]','方式： 原生 原生 原生',
+    '六、邮局连通性及黑名单检测','黑名单 0'
+  ].join('\n')
+  const html = await localReportResponse({report_text:text,tested_at:1797218645000}, 'test').text()
+  const compact = html.split('<details>')[0]
+  assert.doesNotMatch(compact, /<div class="service">/)
+  assert.match(compact, /地区： \[MX\]     \[US\]/)
+})
