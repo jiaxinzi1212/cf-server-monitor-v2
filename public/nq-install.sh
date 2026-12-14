@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+export HOME="${HOME:-/root}"
+RUNNER_ONLY=0
+case "$#" in
+  0) ;;
+  1) if [ "$1" = "--runner-only" ]; then RUNNER_ONLY=1; else echo "[ERROR] Unsupported option: $1" >&2; exit 1; fi ;;
+  *) echo "[ERROR] Unsupported options" >&2; exit 1 ;;
+esac
 RUNNER=/usr/local/bin/cfsm-nodequality
 SERVICE=/etc/systemd/system/cfsm-nodequality.service
 TIMER=/etc/systemd/system/cfsm-nodequality.timer
@@ -12,7 +19,7 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 
-for cmd in bash curl grep sed; do
+for cmd in bash curl grep sed awk jq mktemp; do
   command -v "$cmd" >/dev/null 2>&1 || {
     echo "[ERROR] 缺少依赖：$cmd" >&2
     exit 1
@@ -39,10 +46,31 @@ if [ -z "$PROBE_CONFIG" ]; then
   exit 1
 fi
 
-cat > "$RUNNER" <<'RUNNER_EOF'
+# In-place upgrade preserves the timer, cron files, agent and state.
+if [ -L "$RUNNER" ]; then
+  echo "[ERROR] Refusing to replace a symbolic link" >&2
+  exit 1
+fi
+if [ "$RUNNER_ONLY" -eq 1 ] && { [ ! -f "$RUNNER" ] || ! grep -Fq 'NodeQuality test started' "$RUNNER"; }; then
+  echo "[ERROR] No compatible installed full NodeQuality runner" >&2
+  exit 1
+fi
+INSTALL_LOCK=/tmp/cfsm-nodequality.lock
+if ! mkdir "$INSTALL_LOCK" 2>/dev/null; then
+  echo "[ERROR] A test or installer is already running" >&2
+  exit 1
+fi
+RUNNER_TMP=""
+trap 'if [ -n "$RUNNER_TMP" ]; then rm -f "$RUNNER_TMP"; fi; rmdir "$INSTALL_LOCK" 2>/dev/null || true' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+RUNNER_TMP=$(mktemp "$RUNNER.new.XXXXXX")
+cat > "$RUNNER_TMP" <<'RUNNER_EOF'
 #!/usr/bin/env bash
 set -u
+umask 077
 
+TMP_DIR=""
 LOG_FILE=/var/log/cfsm-nodequality.log
 LOCK_DIR=/tmp/cfsm-nodequality.lock
 STATE_DIR=/var/lib/cfsm-nodequality
@@ -75,7 +103,8 @@ read_config_value() {
 }
 
 cleanup() {
-  rm -rf "$LOCK_DIR" 2>/dev/null || true
+  if [ -n "$TMP_DIR" ]; then rm -rf "$TMP_DIR" 2>/dev/null || true; fi
+  rmdir "$LOCK_DIR" 2>/dev/null || true
 }
 
 mkdir -p "$STATE_DIR"
@@ -98,7 +127,9 @@ if ! mkdir "$LOCK_DIR" 2>/dev/null; then
   echo "[$(date '+%F %T')] NodeQuality already running; skip." >> "$LOG_FILE"
   exit 0
 fi
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 PROBE_CONFIG="$(find_probe_config || true)"
 if [ -z "$PROBE_CONFIG" ]; then
@@ -118,8 +149,15 @@ fi
 BASE_URL="${WORKER_URL%/}"
 BASE_URL="${BASE_URL%/update}"
 REPORT_ENDPOINT="${BASE_URL}/api/nq-report"
-TMP_OUTPUT="$(mktemp /tmp/cfsm-nodequality.XXXXXX)"
-trap 'rm -f "$TMP_OUTPUT"; cleanup' EXIT INT TERM
+TMP_DIR="$(mktemp -d /tmp/cfsm-nq-local.XXXXXX)" || exit 1
+TMP_OUTPUT="$TMP_DIR/nodequality.log"
+LOCAL_REPORT="$TMP_DIR/report.txt"
+PAYLOAD_FILE="$TMP_DIR/payload.json"
+RESPONSE_FILE="$TMP_DIR/response.json"
+NQ_SCRIPT="$TMP_DIR/NodeQuality.sh"
+CAPTURE_SCRIPT="$TMP_DIR/NodeQuality-capture.sh"
+export CFSM_NQ_CAPTURE="$TMP_DIR/captured"
+mkdir -p "$CFSM_NQ_CAPTURE" || exit 1
 
 {
   echo
@@ -128,42 +166,146 @@ trap 'rm -f "$TMP_OUTPUT"; cleanup' EXIT INT TERM
   echo "server_id=$SERVER_ID"
 } >> "$LOG_FILE"
 
-# 与已经人工验证成功的模式保持一致：基础信息=是、IP质量=是、网络质量=低流量、回程=是。
+# Keep the official source and existing test choices (hardware, IP, low-data
+# network and return routes). Capture the upstream result logs before cleanup.
+if ! command -v jq >/dev/null 2>&1; then
+  echo "[$(date '+%F %T')] ERROR: jq is required" >> "$LOG_FILE"
+  exit 1
+fi
+if ! curl -fsSL --retry 3 --connect-timeout 15 --max-time 90 \
+    https://run.NodeQuality.com -o "$NQ_SCRIPT" >> "$LOG_FILE" 2>&1 ||
+   ! bash -n "$NQ_SCRIPT"; then
+  echo "[$(date '+%F %T')] ERROR: NodeQuality download or syntax check failed" >> "$LOG_FILE"
+  exit 1
+fi
+
+cat > "$TMP_DIR/capture.inc" <<'CAPTURE_EOF'
+    # CFSM capture: the private destination is outside the upstream BenchOS tree.
+    if [ -n "$CFSM_NQ_CAPTURE" ] && [ -d "$CFSM_NQ_CAPTURE" ]; then
+        for _cfsm_log in header_info.log hardware_quality.log ip_quality.log net_quality.log backroute_trace.log; do
+            if [ -f "$result_directory/$_cfsm_log" ]; then
+                cp -- "$result_directory/$_cfsm_log" "$CFSM_NQ_CAPTURE/$_cfsm_log" || true
+            fi
+        done
+    fi
+CAPTURE_EOF
+
+# Only instrument the audited single upload_result invocation. On upstream
+# layout changes, run the original script and retain its external report.
+if awk -v hook="$TMP_DIR/capture.inc" '
+/^[[:space:]]+upload_result[[:space:]]*$/ {
+    while ((getline line < hook) > 0) print line
+    close(hook)
+    n++
+}
+{print}
+END {if (n != 1) exit 1}
+' "$NQ_SCRIPT" > "$CAPTURE_SCRIPT" && bash -n "$CAPTURE_SCRIPT"; then
+  TEST_SCRIPT="$CAPTURE_SCRIPT"
+else
+  echo "[$(date '+%F %T')] WARN: upstream capture hook unavailable; using official external report fallback" >> "$LOG_FILE"
+  TEST_SCRIPT="$NQ_SCRIPT"
+fi
+
 set +e
-printf 'y\ny\nl\ny\n' | bash <(curl -fsSL --retry 3 --connect-timeout 15 https://run.NodeQuality.com) >"$TMP_OUTPUT" 2>&1
+printf 'y\ny\nl\ny\n' | bash "$TEST_SCRIPT" > "$TMP_OUTPUT" 2>&1
 TEST_RC=$?
 set -e
 
 cat "$TMP_OUTPUT" >> "$LOG_FILE"
-REPORT_URL="$(grep -Eo 'https://nodequality\.com/r/[A-Za-z0-9_-]+' "$TMP_OUTPUT" | tail -n 1 || true)"
+REPORT_URL="$(grep -Eio 'https://(www\.)?nodequality\.com/r/[A-Za-z0-9_-]+' "$TMP_OUTPUT" | tail -n 1 || true)"
+TESTED_AT="$(date +%s)"
 
-if [ -z "$REPORT_URL" ]; then
-  echo "[$(date '+%F %T')] ERROR: NodeQuality report URL not found (exit=$TEST_RC)" >> "$LOG_FILE"
+# Assemble actual component logs, not the mixed interactive console transcript.
+# A missing section is explicitly labeled. Strip control characters; never
+# include the upstream JSON, config, or credentials in the uploaded report.
+ESC=$(printf '\033')
+clean_report() {
+  LC_ALL=C tr '\r' '\n' < "$1" |
+    LC_ALL=C sed -E "s/$ESC\\[[0-?]*[ -/]*[@-~]//g" |
+    LC_ALL=C tr -d '\000-\010\013\014\016-\037\177'
+}
+
+append_section() {
+  printf '\n=== CFSM NQ: %s ===\n' "$1"
+  if [ -s "$CFSM_NQ_CAPTURE/$2" ]; then
+    clean_report "$CFSM_NQ_CAPTURE/$2"
+    printf '\n'
+  else
+    printf '[未采集到该分区的输出]\n'
+  fi
+}
+
+LOCAL_VALID=0
+if [ -s "$CFSM_NQ_CAPTURE/ip_quality.log" ]; then
+  clean_report "$CFSM_NQ_CAPTURE/ip_quality.log" > "$TMP_DIR/ip-check.txt"
+  if grep -Eiq 'IP质量体检报告|IP QUALITY CHECK REPORT' "$TMP_DIR/ip-check.txt" &&
+     grep -Eiq '黑名单检测|BLACKLIST' "$TMP_DIR/ip-check.txt"; then
+    {
+      printf 'NodeQuality 本地综合报告\n'
+      append_section HEADER header_info.log
+      append_section HARDWARE hardware_quality.log
+      append_section IP ip_quality.log
+      append_section NETWORK net_quality.log
+      append_section ROUTE backroute_trace.log
+      printf '\n=== CFSM NQ: END ===\n'
+    } > "$LOCAL_REPORT"
+    if [ "$(wc -c < "$LOCAL_REPORT")" -le 196608 ]; then
+      LOCAL_VALID=1
+    fi
+  fi
+fi
+
+if [ "$LOCAL_VALID" -eq 1 ]; then
+  echo "[$(date '+%F %T')] Local-first NodeQuality report" >> "$LOG_FILE"
+  jq -n --arg id "$SERVER_ID" --arg secret "$SECRET" \
+    --rawfile report_text "$LOCAL_REPORT" --arg report_url "$REPORT_URL" \
+    --argjson tested_at "$TESTED_AT" \
+    '{id:$id,secret:$secret,report_text:$report_text,report_url:$report_url,tested_at:$tested_at}' > "$PAYLOAD_FILE"
+elif [ -n "$REPORT_URL" ]; then
+  echo "[$(date '+%F %T')] WARN: full local report unavailable; using external backup" >> "$LOG_FILE"
+  jq -n --arg id "$SERVER_ID" --arg secret "$SECRET" \
+    --arg report_url "$REPORT_URL" --argjson tested_at "$TESTED_AT" \
+    '{id:$id,secret:$secret,report_url:$report_url,tested_at:$tested_at}' > "$PAYLOAD_FILE"
+else
+  echo "[$(date '+%F %T')] ERROR: no valid local or external NodeQuality report (exit=$TEST_RC)" >> "$LOG_FILE"
   exit 1
 fi
 
-TESTED_AT="$(date +%s)"
-PAYLOAD="$(printf '{\"id\":\"%s\",\"secret\":\"%s\",\"report_url\":\"%s\",\"tested_at\":%s}' \
-  "$SERVER_ID" "$SECRET" "$REPORT_URL" "$TESTED_AT")"
-
-if curl -fsS --retry 3 --connect-timeout 15 \
+if curl -fsS --connect-timeout 15 --max-time 60 \
   -X POST "$REPORT_ENDPOINT" \
   -H 'Content-Type: application/json' \
-  --data "$PAYLOAD" >> "$LOG_FILE" 2>&1; then
+  --data-binary "@$PAYLOAD_FILE" -o "$RESPONSE_FILE" 2>> "$LOG_FILE" &&
+  jq -e '.success == true and (.report_url | type == "string" and length > 0)' "$RESPONSE_FILE" >/dev/null 2>&1; then
+  cat "$RESPONSE_FILE" >> "$LOG_FILE"
   echo >> "$LOG_FILE"
-  echo "[$(date '+%F %T')] uploaded: $REPORT_URL" >> "$LOG_FILE"
+  REPORT_URL="$(jq -r '.report_url' "$RESPONSE_FILE")"
+  MODE="$(jq -r '.report_mode // "external"' "$RESPONSE_FILE")"
+  echo "[$(date '+%F %T')] uploaded: $REPORT_URL ($MODE)" >> "$LOG_FILE"
   if [ "$SCHEDULED" -eq 1 ]; then
     printf '%s\n' "$BJ_STAMP" > "$LAST_RUN_FILE"
   fi
   printf '%s\n' "$REPORT_URL"
 else
-  echo >> "$LOG_FILE"
-  echo "[$(date '+%F %T')] ERROR: failed to upload report to $REPORT_ENDPOINT" >> "$LOG_FILE"
+  echo "[$(date '+%F %T')] ERROR: failed to upload NodeQuality report to $REPORT_ENDPOINT" >> "$LOG_FILE"
   exit 1
 fi
 RUNNER_EOF
 
-chmod 700 "$RUNNER"
+bash -n "$RUNNER_TMP"
+chmod 700 "$RUNNER_TMP"
+if [ -f "$RUNNER" ]; then
+  mkdir -p -m 700 /root/cfsm-nodequality-backups
+  BACKUP=$(mktemp -d /root/cfsm-nodequality-backups/local-report.XXXXXX)
+  cp -p "$RUNNER" "$BACKUP/cfsm-nodequality"
+  echo "[INFO] Backup: $BACKUP/cfsm-nodequality"
+fi
+mv -f "$RUNNER_TMP" "$RUNNER"
+RUNNER_TMP=""
+if [ "$RUNNER_ONLY" -eq 1 ]; then
+  echo "[OK] Existing NodeQuality runner updated; schedule and CF agent unchanged."
+  exit 0
+fi
 
 # 清掉旧的 fallback cron 标记，便于重复运行安装器。
 if [ -f "$BUSYBOX_CRON" ]; then
