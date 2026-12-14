@@ -162,6 +162,12 @@ done
 # and skip the extra IPv4 large-packet suite. Never silently run a nationwide
 # speedtest if the upstream function/anchors change.
 awk '
+  $0 == "speedtest_group_specs() {" {
+    print
+    print "  printf \"%s\\n\" \"广东|cn-guangzhou|unlimited\""
+    print "  return 0"
+    f++; next
+  }
   $0 == "speedtest_applecdn_tests_enabled() {" {
     print
     print "  [ \"$SPEEDTEST_APPLECDN_ENABLED\" = \"1\" ]"
@@ -185,7 +191,7 @@ awk '
     e++; next
   }
   { print }
-  END {if (a!=1 || b!=1 || c!=1 || d!=1 || e!=1) exit 1}
+  END {if (a!=1 || b!=1 || c!=1 || d!=1 || e!=1 || f!=1) exit 1}
 ' "$TQ_CORE" > "$TMP_DIR/core-adapted.sh" &&
 bash -n "$TMP_DIR/core-adapted.sh" || {
   echo "[$(date '+%F %T')] ERROR: upstream scope adapter changed; refusing wider tests" >> "$LOG_FILE"
