@@ -134,9 +134,9 @@ test('optimized IPQuality report keeps the five paired rows and actual states', 
   const compact = html.split('<details>')[0]
   assert.equal((compact.match(/<div class="media-pair">/g) || []).length, 5)
   assert.equal((compact.match(/<div class="service">/g) || []).length, 10)
-  assert.match(compact, /<b>Reddit<\/b><span class="bad">失败<\/span><span class="region muted">—<\/span>/)
+  assert.match(compact, /<b>Reddit<\/b><span class="bad">失败<\/span><span class="region muted"><\/span>/)
   assert.match(compact, /<b>Meta<\/b><span class="bad">屏蔽<\/span>/)
-  assert.match(compact, /<b>AmazonPV<\/b><span class="warn">仅IPv4<\/span>/)
+  assert.match(compact, /<b>AmazonPV<\/b><span class="muted">仅IPv4<\/span>/)
 })
 
 test('ambiguous legacy columns retain original text rather than assign the wrong region', async () => {
@@ -149,5 +149,62 @@ test('ambiguous legacy columns retain original text rather than assign the wrong
   const html = await localReportResponse({report_text:text,tested_at:1797218645000}, 'test').text()
   const compact = html.split('<details>')[0]
   assert.doesNotMatch(compact, /<div class="service">/)
-  assert.match(compact, /地区： \[MX\]     \[US\]/)
+  assert.match(compact.replace(/<[^>]*>/g, ''), /地区： \[MX\]     \[US\]/)
+})
+
+
+test('classic terminal keeps original banners, data columns, colored risk scale and footer', async () => {
+  const text = [
+    '########################################################################',
+    '                       IP质量体检报告：219.62.*.*',
+    '                  https://github.com/mihomoQ/IPQuality',
+    '报告时间：2026-12-08 09:00:36 CST  脚本版本：v2026-12-08',
+    '########################################################################',
+    '一、基础信息（Maxmind 数据库）',
+    '自治系统号：            AS17676',
+    '组织：                  SoftBank Corp.',
+    'IP类型：                 原生IP',
+    '二、IP类型属性',
+    '数据库：      IPinfo    ipregistry    ipapi',
+    '使用类型：     家宽        家宽        家宽',
+    '三、风险评分',
+    '风险等级：      极低         低       中等       高         极高',
+    'Scamalytics：    3|低风险',
+    '四、风险因子',
+    '库： IPinfo ipapi IPWHOIS',
+    '地区：    [JP]    [JP]    [JP]',
+    '代理：     否      是      无',
+    '五、流媒体及AI服务解锁检测',
+    'TikTok     解锁    [JP]    原生    |   ChatGPT    解锁    [JP]    原生',
+    '六、邮局连通性及黑名单检测',
+    '本地25端口出站：阻断',
+    '通信：远端25端口不可达',
+    'IP地址黑名单数据库：  有效 423   正常 419   已标记 4   黑名单 0',
+    '========================================================================',
+    '今日IP检测量：451；总检测量：2702895。感谢使用xy系列脚本！'
+  ].join('\n\n')
+  const html = await localReportResponse({report_text:text,tested_at:1797218645000}, 'test').text()
+  const compact = html.split('<details>')[0]
+  assert.match(compact, /background:#1e1e1e/)
+  assert.match(compact, /class="terminal-line report-banner">IP质量体检报告： <span class="ip">219\.62\.\*\.\*<\/span>/)
+  assert.match(compact, /class="terminal-line report-meta">https:\/\/github\.com\/mihomoQ\/IPQuality/)
+  assert.match(compact, /class="field">自治系统号：<\/span><span class="base-value"> {12}AS17676/)
+  assert.match(compact, /class="risk-scale"/)
+  assert.equal((compact.match(/class="risk-level risk-[0-4]"/g) || []).length, 5)
+  assert.match(compact, /3\|<span class="good">低风险<\/span>/)
+  assert.match(compact, /<span class="good">否<\/span> {6}<span class="bad">是<\/span> {6}<span class="muted">无<\/span>/)
+  assert.match(compact, /class="bad">远端25端口不可达<\/span>/)
+  assert.match(compact, /class="warn">已标记 <b>4<\/b>/)
+  assert.match(compact, /class="terminal-line report-footer">今日IP检测量：451/)
+  assert.equal((compact.match(/class="terminal-line divider-line"/g) || []).length, 3)
+})
+
+test('each stored report retains its own banner and section order', async () => {
+  const first = 'IP质量体检报告：190.123.*.*\n一、基础信息\n城市：MX\n六、邮局连通性及黑名单检测\n黑名单 0\n========================================================================'
+  const second = '########################################################################\nIP质量体检报告：2400:2411:b9c2:*:*:*:*:*\n一、基础信息\n城市：JP\n六、邮局连通性及黑名单检测\n黑名单 0'
+  const html = await localReportResponse({report_text:first+'\n'+second,tested_at:1797218645000}, 'dual').text()
+  const compact = html.split('<details>')[0]
+  assert.equal((compact.match(/class="terminal-line report-banner"/g) || []).length, 2)
+  assert.ok(compact.indexOf('190.123.*.*') < compact.indexOf('2400:2411:b9c2'))
+  assert.equal((compact.match(/<h2>/g) || []).length, 4)
 })
