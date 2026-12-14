@@ -88,22 +88,40 @@ test('TQ creates and retains independent history without querying or deleting NQ
 const installer = readFileSync(new URL('../public/tq-install.sh',import.meta.url),'utf8')
 const runner=installer.split("<<'RUNNER_EOF'\n")[1].split('\nRUNNER_EOF\n')[0]
 
-test('TQ installer and runner parse; install is manual and has shared lock',()=>{
+test('TQ installer and runner parse; monthly timer and shared lock are correct',()=>{
   for(const code of [installer,runner]){
     const result=spawnSync('bash',['-n'],{input:code,encoding:'utf8'})
     assert.equal(result.status,0,result.stderr)
   }
   assert.match(runner,/--only-speedtest --province gd -v4 --no-rank-upload/)
   assert.match(runner,/LOCK_DIR=\/tmp\/cfsm-nodequality\.lock/)
-  assert.doesNotMatch(installer,/OnCalendar=|crontab|systemctl enable/)
+  assert.match(installer,/^OnCalendar=\*-\*-01 05:00:00 Asia\/Shanghai$/m)
+  assert.match(installer,/^Persistent=false$/m)
+  assert.match(installer,/ExecStart=\/usr\/local\/bin\/cfsm-tcpquality --scheduled/)
+  assert.doesNotMatch(installer,/systemctl (?:enable|restart) cfsm-nodequality/)
+  assert.match(runner,/last-scheduled-attempt/)
 })
 
-function runMocked({locked=false,incomplete=false}={}) {
+function runMocked({locked=false,incomplete=false,scheduled=false,day='01',hour='05',already=false}={}) {
   const root=mkdtempSync(join(tmpdir(),'cfsm-tq-test-'))
   try{
     mkdirSync(join(root,'bin'))
     writeFileSync(join(root,'config.conf'),'SERVER_ID="test"\nSECRET="fixture-only"\nWORKER_URL="https://example.invalid/update"\n')
     writeFileSync(join(root,'bin','id'),'#!/bin/bash\necho 0\n',{mode:0o700})
+    writeFileSync(join(root,'bin','date'),[
+      '#!/bin/bash',
+      'case "$1" in',
+      '  +%d) echo '+day+';;',
+      '  +%H) echo '+hour+';;',
+      '  +%Y%m) echo 202701;;',
+      '  +%s) echo 1798750800;;',
+      '  *) exec /bin/date "$@";;',
+      'esac'
+    ].join('\n'),{mode:0o700})
+    if(already){
+      mkdirSync(join(root,'state'))
+      writeFileSync(join(root,'state','last-scheduled-attempt'),'202701\n')
+    }
     writeFileSync(join(root,'upstream.sh'),[
       '#!/bin/bash',
       'set -e',
@@ -130,18 +148,26 @@ function runMocked({locked=false,incomplete=false}={}) {
     for(const [from,to] of [
       ['/var/log/cfsm-tcpquality.log',join(root,'runner.log')],
       ['/tmp/cfsm-nodequality.lock',join(root,'lock')],
+      ['/var/lib/cfsm-tcpquality',join(root,'state')],
       ['/etc/config/cf-probe/config.conf',join(root,'config.conf')],
       ['/tmp/cfsm-tq-local.XXXXXX',join(root,'tq.XXXXXX')]
     ]) code=code.replaceAll(from,to)
     if(locked)mkdirSync(join(root,'lock'))
-    const result=spawnSync('bash',['-s'],{input:code,encoding:'utf8',cwd:root,timeout:15000,
+    const result=spawnSync('bash',scheduled?['-s','--','--scheduled']:['-s'],{input:code,encoding:'utf8',cwd:root,timeout:15000,
       env:{...process.env,HOME:root,PATH:join(root,'bin')+':'+process.env.PATH,CFSM_TEST_ROOT:root}})
     const log=existsSync(join(root,'runner.log'))?readFileSync(join(root,'runner.log'),'utf8'):''
+    if(scheduled && (day!=='01'||hour!=='05'||already)){
+      assert.equal(result.status,0,result.stdout+'\n'+result.stderr)
+      assert.equal(existsSync(join(root,'payload.json')),false)
+      if(already)assert.match(log,/Monthly TQ already attempted/)
+      return
+    }
     if(locked||incomplete){
       assert.notEqual(result.status,0,result.stdout+'\n'+result.stderr)
       assert.equal(existsSync(join(root,'payload.json')),false)
       assert.equal(existsSync(join(root,'lock')),locked)
       assert.match(log,locked?/already running/:/no completed TQ table/)
+      if(scheduled) assert.equal(existsSync(join(root,'state','last-scheduled-attempt')),incomplete&&!locked)
       return
     }
     assert.equal(result.status,0,result.stdout+'\n'+result.stderr+'\n'+log)
@@ -152,8 +178,101 @@ function runMocked({locked=false,incomplete=false}={}) {
     assert.ok(parseGuangdongTqReport(payload.report_text))
     assert.doesNotMatch(payload.report_text,/progress|rootfs cleaned|fixture-only/)
     assert.match(log,/uploaded: \/api\/tq-open\?id=test \(local\)/)
+    if(scheduled)assert.equal(readFileSync(join(root,'state','last-scheduled-attempt'),'utf8'),'202701\n')
+    else assert.equal(existsSync(join(root,'state','last-scheduled-attempt')),already)
   }finally{rmSync(root,{recursive:true,force:true})}
 }
 test('TQ runner uploads only final completed Guangdong table (mocked upstream/CF)',()=>runMocked())
 test('TQ runner rejects incomplete table and releases own lock',()=>runMocked({incomplete:true}))
 test('TQ runner does not delete an active NQ shared lock',()=>runMocked({locked:true}))
+
+
+test('TQ scheduled mode runs day 1 at 05:00, only one automatic attempt per month',()=>{
+  runMocked({scheduled:true})
+  runMocked({scheduled:true,day:'15'})
+  runMocked({scheduled:true,hour:'04'})
+  runMocked({scheduled:true,already:true})
+})
+test('TQ scheduled failure consumes only one attempt; lock conflict does not',()=>{
+  runMocked({scheduled:true,incomplete:true})
+  runMocked({scheduled:true,locked:true})
+})
+test('TQ manual testing remains available outside schedule and after monthly attempt',()=>{
+  runMocked({day:'15',hour:'14'})
+  runMocked({already:true,day:'15',hour:'14'})
+})
+
+function simulateInstall(backend) {
+  const root=mkdtempSync(join(tmpdir(),'cfsm-tq-install-'))
+  try{
+    const systemd=join(root,'systemd')
+    const cron=join(root,'cron.d')
+    const busybox=join(root,'crontabs')
+    const units=join(root,'units')
+    for (const p of [join(root,'bin'),cron,busybox,units,join(root,'backups')]) mkdirSync(p)
+    if(backend==='systemd')mkdirSync(systemd)
+    const runnerPath=join(root,'cfsm-tcpquality')
+    const timerPath=join(units,'cfsm-tcpquality.timer')
+    const servicePath=join(units,'cfsm-tcpquality.service')
+    const cronPath=join(cron,'cfsm-tcpquality')
+    const rootCron=join(busybox,'root')
+    const nqTimer=join(units,'cfsm-nodequality.timer')
+    const nqCron=join(cron,'cfsm-nodequality')
+    const oldNqCron='*/5 * * * * /usr/local/bin/cfsm-nodequality --scheduled # CFSM_NODEQUALITY\n# unrelated cron\n'
+    writeFileSync(rootCron,oldNqCron+'*/10 * * * * '+runnerPath+' --scheduled # CFSM_TCPQUALITY\n')
+    writeFileSync(nqTimer,'OnCalendar=*-*-01 03:00:00 Asia/Shanghai\n')
+    writeFileSync(nqCron,'unchanged\n')
+    writeFileSync(join(root,'config.conf'),'SERVER_ID=test\nSECRET=fixture-only\nWORKER_URL=https://example.invalid/update\n')
+    writeFileSync(join(root,'bin','id'),'#!/bin/bash\necho 0\n',{mode:0o700})
+    writeFileSync(join(root,'bin','systemctl'),'#!/bin/bash\nprintf "%s\\n" "$*" >> "$CFSM_TEST_ROOT/systemctl.log"\n',{mode:0o700})
+    writeFileSync(join(root,'bin','pidof'),[
+      '#!/bin/bash',
+      'case "$CFSM_TEST_BACKEND:$1" in',
+      '  busybox:crond|cron:cron) echo 123;;',
+      '  *) exit 1;;',
+      'esac'
+    ].join('\n'),{mode:0o700})
+    let code=installer
+    for (const [from,to] of [
+      ['/usr/local/bin/cfsm-tcpquality',runnerPath],
+      ['/etc/systemd/system/cfsm-tcpquality.service',servicePath],
+      ['/etc/systemd/system/cfsm-tcpquality.timer',timerPath],
+      ['/etc/cron.d/cfsm-tcpquality',cronPath],
+      ['/etc/crontabs/root',rootCron],
+      ['/etc/crontabs',busybox],
+      ['/etc/cron.d',cron],
+      ['/run/systemd/system',systemd],
+      ['/root/cfsm-nodequality-backups',join(root,'backups')],
+      ['/etc/config/cf-probe/config.conf',join(root,'config.conf')],
+      ['/tmp/cfsm-nodequality.lock',join(root,'lock')]
+    ]) code=code.replaceAll(from,to)
+    const run=()=>spawnSync('bash',['-s'],{input:code,encoding:'utf8',cwd:root,timeout:15000,
+      env:{...process.env,HOME:root,PATH:join(root,'bin')+':'+process.env.PATH,CFSM_TEST_ROOT:root,CFSM_TEST_BACKEND:backend}})
+    for(let i=0;i<2;i++){
+      const result=run()
+      assert.equal(result.status,0,result.stdout+'\n'+result.stderr)
+      assert.match(result.stdout,/1st at 05:00 Asia\/Shanghai/)
+      assert.equal(existsSync(join(root,'lock')),false)
+      assert.equal(readFileSync(nqTimer,'utf8'),'OnCalendar=*-*-01 03:00:00 Asia/Shanghai\n')
+      assert.equal(readFileSync(nqCron,'utf8'),'unchanged\n')
+      assert.ok(readFileSync(rootCron,'utf8').startsWith(oldNqCron))
+      if(backend==='systemd'){
+        assert.match(readFileSync(timerPath,'utf8'),/^OnCalendar=\*-\*-01 05:00:00 Asia\/Shanghai$/m)
+        assert.match(readFileSync(servicePath,'utf8'),/ --scheduled/)
+        assert.match(readFileSync(rootCron,'utf8'),/# CFSM_NODEQUALITY/)
+        assert.doesNotMatch(readFileSync(rootCron,'utf8'),/# CFSM_TCPQUALITY/)
+        assert.equal(existsSync(cronPath),false)
+        assert.doesNotMatch(readFileSync(join(root,'systemctl.log'),'utf8'),/cfsm-nodequality|start cfsm-tcpquality.service/)
+      }else if(backend==='cron'){
+        assert.match(readFileSync(cronPath,'utf8'),/root .* --scheduled # CFSM_TCPQUALITY/)
+        assert.doesNotMatch(readFileSync(rootCron,'utf8'),/# CFSM_TCPQUALITY/)
+      }else{
+        assert.equal((readFileSync(rootCron,'utf8').match(/# CFSM_TCPQUALITY/g)||[]).length,1)
+        assert.equal(existsSync(cronPath),false)
+      }
+    }
+  }finally{rmSync(root,{recursive:true,force:true})}
+}
+for (const backend of ['systemd','cron','busybox']) {
+  test('TQ monthly installer is idempotent and preserves NQ schedules: '+backend,()=>simulateInstall(backend))
+}
