@@ -1,7 +1,7 @@
 import app, { MetricsBroadcaster as BaseMetricsBroadcaster } from './index.js'
 import { loadSiteSettings } from './utils/settings.js'
 import { checkAuth } from './middleware/auth.js'
-import { parseTqReport, tqExternalUrl, tqReportPath, tqLocalResponse, storeTqReport, latestTqReport, getLatestTqReports } from './utils/tq-report.js'
+import { parseGuangdongTqReport, tqExternalUrl, tqReportPath, tqLocalResponse, storeTqReport, latestTqReport, getLatestTqReports } from './utils/tq-report.js'
 import { LOCAL_IP_REPORT, LOCAL_NQ_REPORT, normalizeLocalReport, selectReportStorage, localReportPath, externalReportUrl, readReportJson, localReportResponse, ensureReportTextColumn } from './utils/nq-local-report.js'
 
 // Wrangler 需要在 Worker 入口文件中直接看到 Durable Object class。
@@ -395,7 +395,7 @@ async function handleTcpQualityOpen(request, env) {
   const server = await env.DB.prepare('SELECT id, name, is_hidden FROM servers WHERE id = ? LIMIT 1').bind(id).first()
   if (!server || (!isLoggedIn && Number(server.is_hidden) === 1)) return jsonResponse({error:'Server not found'},404)
   const report = await latestTqReport(env.DB,id)
-  if (report && parseTqReport(report.report_text)) return tqLocalResponse(report,server.name)
+  if (report && parseGuangdongTqReport(report.report_text)) return tqLocalResponse(report,server.name)
   const backup = tqExternalUrl(report?.report_url)
   return backup ? nqRedirect(backup) : jsonResponse({error:'TQ report unavailable'},404)
 }
@@ -412,16 +412,9 @@ async function handleTcpQualityReport(request, env) {
   const id = String(body?.id || '').trim()
   if (!id) return jsonResponse({error:'Missing server id'},400)
   if (!env.API_SECRET || String(body?.secret || '') !== env.API_SECRET) return jsonResponse({error:'Invalid secret'},401)
-  const parsed = parseTqReport(body?.report_text)
+  const parsed = parseGuangdongTqReport(body?.report_text)
   const backup = tqExternalUrl(body?.report_url)
-  // This integration only stores a complete Guangdong IPv4 report. The three
-  // rows must be separate carriers; failed measurements remain real results.
-  const groups = parsed?.groups || []
-  const carriers = groups[0]?.rows.map(row => row[0].match(/(电信|联通|移动)(?:失败)?$/)?.[1]) || []
-  if (groups.length !== 1 || groups[0].heading !== 'IPv4' || carriers.length !== 3 ||
-      new Set(carriers).size !== 3 || carriers.some(carrier => !carrier)) {
-    return jsonResponse({error:'Invalid or incomplete Guangdong three-carrier TQ table'},400)
-  }
+  if (!parsed) return jsonResponse({error:'Invalid or incomplete Guangdong three-carrier TQ table'},400)
   const server = await env.DB.prepare('SELECT id, name FROM servers WHERE id = ? LIMIT 1').bind(id).first()
   if (!server) return jsonResponse({error:'Server not found'},404)
   const testedAt = normalizeTestedAt(body?.tested_at)
