@@ -60,6 +60,15 @@ export function parseTqReport(value) {
   return {text, groups}
 }
 
+export function parseGuangdongTqReport(value) {
+  const parsed = parseTqReport(value)
+  const groups = parsed?.groups || []
+  const carriers = groups[0]?.rows.map(row => row[0].match(/(电信|联通|移动)(?:失败)?$/)?.[1]) || []
+  if (groups.length !== 1 || groups[0].heading !== 'IPv4' || carriers.length !== 3 ||
+      new Set(carriers).size !== 3 || carriers.some(carrier => !carrier)) return null
+  return parsed
+}
+
 function esc(value) {
   return String(value ?? '').replace(/[&<>"']/g, ch => ({
     '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'
@@ -79,7 +88,7 @@ function metricClass(value, index) {
 }
 
 export function tqLocalResponse(report, serverName) {
-  const parsed = parseTqReport(report.report_text)
+  const parsed = parseGuangdongTqReport(report.report_text)
   if (!parsed) return new Response('Report unavailable', {status:404,headers:{'Cache-Control':'no-store'}})
   const backup = tqExternalUrl(report.report_url)
   const time = new Date(Number(report.tested_at))
@@ -90,11 +99,11 @@ export function tqLocalResponse(report, serverName) {
     g.columns.map(c => '<th scope="col">'+esc(c)+'</th>').join('')+'</tr></thead><tbody>'+
     g.rows.map(row => '<tr>'+row.map((value,i)=>'<td class="'+metricClass(value,i)+'">'+esc(value)+'</td>').join('')+'</tr>').join('')+'</tbody>').join('')
   const html='<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'+
-    '<title>TcpQuality · 单线程测速</title><style>'+
+    '<title>TcpQuality · 广东三网单线程测速</title><style>'+
     ':root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;padding:12px;background:#151515;color:#e4e4e4;font:14px/1.35 ui-monospace,Consolas,"Noto Sans Mono CJK SC",monospace}main{max-width:960px;margin:auto}.meta{font:12px/1.5 system-ui,sans-serif;color:#bbb;margin-bottom:8px}.meta a,th,.node{color:#42a5af}.terminal{background:#1e1e1e;padding:18px;overflow-x:auto;border-radius:5px}h1{font-size:16px;color:#42c6cf;margin:0 0 8px}table{border-collapse:collapse;min-width:80ch}th,td{font-weight:400;text-align:right;padding:2px 10px;white-space:nowrap}th{padding-top:10px}td:first-child,th:first-child{text-align:left}.good{color:#a4cf62}.warn{color:#e8c44c}.bad{color:#ff6969}.muted{color:#999}.note{color:#aaa}details{margin-top:8px}pre{white-space:pre;overflow-x:auto}'+
     '</style><body><main><div class="meta">TcpQuality · '+esc(serverName)+' · '+esc(date)+' (北京时间) · CF 自主存储'+
     (backup?' · <a href="'+esc(backup)+'" target="_blank" rel="noopener noreferrer">第三方备用报告</a>':'')+
-    '</div><article class="terminal"><h1>单线程测速</h1><table>'+table+'</table><p class="note">'+esc(NOTE)+'</p></article>'+
+    '</div><article class="terminal"><h1>广东三网 · IPv4 单线程测速</h1><table>'+table+'</table><p class="note">'+esc(NOTE)+'</p></article>'+
     '<details><summary>查看原始测速表</summary><pre>'+esc(parsed.text)+'</pre></details></main></body></html>'
   return new Response(html,{headers:{
     'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store',
