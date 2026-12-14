@@ -1,20 +1,70 @@
 // IPQuality local reports. Only plain text is accepted; never embed agent HTML.
 export const LOCAL_IP_REPORT = 'local:ipquality'
 export const MAX_REPORT_BYTES = 32 * 1024
-export const MAX_REQUEST_BYTES = 96 * 1024
+export const LOCAL_NQ_REPORT = 'local:nodequality'
+export const MAX_FULL_REPORT_BYTES = 192 * 1024
+export const MAX_REQUEST_BYTES = 1024 * 1024
 
-export function normalizeLocalReport(value) {
-  if (typeof value !== 'string') return ''
-  if (new TextEncoder().encode(value).length > MAX_REPORT_BYTES) return ''
-  const text = value
+const FULL_REPORT_HEADER = 'NodeQuality 本地综合报告'
+const FULL_SECTIONS = [
+  ['HEADER', '基础信息'],
+  ['HARDWARE', '硬件性能'],
+  ['IP', 'IP 质量'],
+  ['NETWORK', '网络质量（低流量模式）'],
+  ['ROUTE', '回程路由']
+]
+
+function stripReportControls(value) {
+  return value
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
     .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
     .replace(/\r\n?/g, '\n')
     .replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '')
     .trim()
-  // A Lite report is valid, but a download error or incomplete terminal output is not.
-  if (!/(?:IP质量体检报告|IP QUALITY CHECK REPORT)/i.test(text)) return ''
-  if (!/(?:黑名单检测|BLACKLIST)/i.test(text)) return ''
-  return text
+}
+
+function validIPText(text) {
+  return /(?:IP质量体检报告|IP QUALITY CHECK REPORT)/i.test(text) &&
+    /(?:黑名单检测|BLACKLIST)/i.test(text)
+}
+
+function fullSections(text) {
+  if (!text.startsWith(FULL_REPORT_HEADER + '\n')) return null
+  const parts = text.split(/^=== CFSM NQ: ([A-Z]+) ===$/m)
+  if (parts.length !== 13 || parts[0].trim() !== FULL_REPORT_HEADER ||
+      parts[11] !== 'END' || parts[12].trim()) return null
+  const sections = []
+  for (let i = 0; i < FULL_SECTIONS.length; i++) {
+    const [key, label] = FULL_SECTIONS[i]
+    const content = parts[i * 2 + 2].trim()
+    if (parts[i * 2 + 1] !== key || !content) return null
+    sections.push({key, label, content})
+  }
+  // Do not accept an all-error or truncated output as a successful quality report.
+  if (!validIPText(sections[2].content)) return null
+  return sections
+}
+
+export function normalizeLocalReport(value) {
+  if (typeof value !== 'string') return ''
+  const size = new TextEncoder().encode(value).length
+  if (size > MAX_FULL_REPORT_BYTES) return ''
+  const text = stripReportControls(value)
+  if (text.startsWith(FULL_REPORT_HEADER + '\n')) return fullSections(text) ? text : ''
+  return size <= MAX_REPORT_BYTES && validIPText(text) ? text : ''
+}
+
+export function selectReportStorage(body) {
+  const reportText = normalizeLocalReport(body?.report_text)
+  const externalUrl = externalReportUrl(body?.report_url || body?.url)
+  const localMarker = reportText.startsWith(FULL_REPORT_HEADER + '\n') ? LOCAL_NQ_REPORT : LOCAL_IP_REPORT
+  return {
+    reportText,
+    // Keep the existing column as the backup URL where available. A non-null
+    // report_text takes priority at read time; old URL-only rows are unchanged.
+    reportUrl: externalUrl || (reportText ? localMarker : ''),
+    mode: reportText ? 'local' : 'external'
+  }
 }
 
 export function localReportPath(serverId) {
@@ -222,7 +272,13 @@ export function localReportResponse(report, serverName) {
   const text = normalizeLocalReport(report.report_text)
   if (!text) return new Response('Report unavailable', { status: 404, headers: { 'Cache-Control': 'no-store' } })
   const lite = /(?:IP质量体检报告|IP QUALITY CHECK REPORT)\s*\(Lite\)/i.test(text)
-  const title = lite ? 'IPQuality Lite · 本地报告' : 'IPQuality · 本地报告'
+  const sections = fullSections(text)
+  const title = sections ? 'NodeQuality · 本地综合报告' : lite ? 'IPQuality Lite · 本地报告' : 'IPQuality · 本地报告'
+  const backupUrl = externalReportUrl(report.report_url)
+  const rendered = sections ? sections.map(({key, label, content}) =>
+    '<div class="nq-section-title">===== ' + escapeHtml(label) + ' =====</div>' +
+    (key === 'IP' ? renderCompactReport(content) : '<div class="data">' + content.split('\n').filter(line => line.trim()).map(line => renderLine(line)).join('') + '</div>')
+  ).join('') : renderCompactReport(text)
   const time = new Date(Number(report.tested_at))
   const updated = Number.isFinite(time.getTime())
     ? new Intl.DateTimeFormat('zh-CN', {timeZone:'Asia/Shanghai', year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', second:'2-digit', hourCycle:'h23'}).format(time)
@@ -239,12 +295,14 @@ export function localReportResponse(report, serverName) {
     '.section-1 .good,.section-2 .good,.section-5 .service .good{color:#fff;background:#4d8c0e}.section-3 .good{border-left:3px solid #589c0b}.section-3 .bad{border-left:3px solid #d21616}.section-3 .warn{border-left:3px solid #b89b00}' +
     '.risk-scale{display:inline-flex;width:48ch;vertical-align:baseline}.risk-level{display:inline-block;flex:1;color:#fff;text-align:center;font-style:italic}.risk-0,.risk-1{background:#508e08}.risk-2{background:#b49a04}.risk-3,.risk-4{background:#c91515}' +
     '.media-grid{width:72ch}.media-pair{display:grid;grid-template-columns:35ch 35ch;gap:2ch;position:relative}.media-pair:has(.service:nth-child(2))::after{content:"|";position:absolute;left:35.5ch;color:#777}.service{display:grid;grid-template-columns:10ch 8ch 7ch 8ch;gap:0;align-items:baseline;min-height:1.2em}.service b{font-weight:400;font-style:italic;color:#42a5af}.service span{text-align:center;white-space:nowrap;width:max-content;min-width:5ch}.service .good,.service .bad,.service .warn,.service .muted:not(.region){padding:0 .5ch}.service .bad{color:white;background:#c91515}.service .warn{color:#fff;background:#a18400}.service .muted:not(.region){background:#505050;color:#e1e1e1}.service .region{background:none}.service span:empty{background:none;padding:0}' +
-    'details{margin:8px 0;color:#aaa;font:12px/1.4 system-ui,sans-serif}summary{cursor:pointer}details pre{font:13px/1.25 ui-monospace,Consolas,monospace;white-space:pre;overflow-x:auto;background:#1e1e1e;padding:10px;color:#ddd}' +
+    '.nq-section-title{color:#42c6cf;font-weight:700;margin:10px 0 3px;white-space:pre}.page-meta a{color:#42c6cf}details{margin:8px 0;color:#aaa;font:12px/1.4 system-ui,sans-serif}summary{cursor:pointer}details pre{font:13px/1.25 ui-monospace,Consolas,monospace;white-space:pre;overflow-x:auto;background:#1e1e1e;padding:10px;color:#ddd}' +
     '@media(max-width:640px){body{padding:6px}.terminal{padding:12px;font-size:12px}.page-meta{font-size:11px}}' +
     '</style></head><body><main><div class="page-meta"><strong>' + escapeHtml(title) + '</strong> · ' +
     escapeHtml(serverName) + ' · ' + escapeHtml(updated) + ' (北京时间) · CF 自主存储' +
     (lite ? '<div class="notice">Lite 模式：部分数据源不可用，仅展示实际检测结果。</div>' : '') +
-    '</div><article class="terminal"><div class="terminal-content">' + renderCompactReport(text) + '</div></article>' +
+    (sections ? '<div class="notice">各分区显示实际采集输出；缺项或测试失败不视为通过。</div>' : '') +
+    (backupUrl ? ' · <a href="' + escapeHtml(backupUrl) + '" target="_blank" rel="noopener noreferrer">第三方备用报告</a>' : '') +
+    '</div><article class="terminal"><div class="terminal-content">' + rendered + '</div></article>' +
     '<details><summary>查看完整原始报告</summary><pre>' + escapeHtml(text) + '</pre></details></main></body></html>'
   return new Response(html, { headers: {
     'Content-Type': 'text/html; charset=utf-8',
