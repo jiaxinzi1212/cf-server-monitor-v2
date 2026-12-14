@@ -35,6 +35,9 @@ class FakeWebSocket {
 
 test('frontend WebSocket closes at its lifetime limit without reconnecting', async () => {
   const vite = await createServer({
+    // SSR module loading needs neither a development HTTPS certificate nor mkcert.
+    // Keep this regression test independent of external downloads and API limits.
+    configFile: false,
     appType: 'custom',
     logLevel: 'silent',
     server: { middlewareMode: true }
