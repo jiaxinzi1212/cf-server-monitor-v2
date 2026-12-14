@@ -251,7 +251,7 @@ TIMER_EOF
   install -m 644 "$SCHEDULE_TMP/cfsm-tcpquality.service" "$SERVICE"
   install -m 644 "$SCHEDULE_TMP/cfsm-tcpquality.timer" "$TIMER"
   systemctl daemon-reload
-  systemctl enable --now cfsm-tcpquality.timer
+  systemctl enable cfsm-tcpquality.timer
   systemctl restart cfsm-tcpquality.timer
   rm -f "$CRON_FILE"
 elif [ "$SCHEDULER" = cron ]; then
