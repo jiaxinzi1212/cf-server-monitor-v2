@@ -310,13 +310,14 @@ const curlMock = [
   'esac'
 ].join('\n')
 
-function runMocked(name,fixture) {
+function runMocked(name,fixture,scheduledDay) {
   const root = mkdtempSync(join(tmpdir(),'cfsm-nq-test-'))
   try {
     mkdirSync(join(root,'bin'))
     writeFileSync(join(root,'config.conf'),'SERVER_ID=test\nSECRET=fixture-only\nWORKER_URL=https://example.invalid/update\n')
     writeFileSync(join(root,'fixture.sh'),fixture)
     writeFileSync(join(root,'bin','curl'),curlMock,{mode:0o700})
+    if (scheduledDay) writeFileSync(join(root,'bin','date'), '#!/usr/bin/env bash\ncase "$1" in\n  +%d) echo '+scheduledDay+';;\n  +%H) echo 03;;\n  +%Y%m%d) echo 202612'+scheduledDay+';;\n  *) exec /bin/date "$@";;\nesac\n',{mode:0o700})
     let runner = embeddedRunner(name)
     for(const [from,to] of [
       ['/var/log/cfsm-nodequality.log',join(root,'runner.log')],
@@ -326,13 +327,14 @@ function runMocked(name,fixture) {
       ['/tmp/cfsm-nq-local.XXXXXX',join(root,'nq.XXXXXX')],
       ['/tmp/cfsm-ipquality.XXXXXX',join(root,'ip.XXXXXX')]
     ]) runner=runner.replaceAll(from,to)
-    const result=spawnSync('bash',['-s'],{
+    const result=spawnSync('bash',scheduledDay?['-s','--','--scheduled']:['-s'],{
       input:runner,encoding:'utf8',cwd:root,timeout:15000,
       env:{...process.env,HOME:root,PATH:join(root,'bin')+':'+process.env.PATH,CFSM_TEST_ROOT:root,CFSM_TEST_FIXTURE:join(root,'fixture.sh')}
     })
     const log=existsSync(join(root,'runner.log'))?readFileSync(join(root,'runner.log'),'utf8'):''
     assert.equal(result.status,0,result.stderr+'\n'+log)
     assert.equal(existsSync(join(root,'runner.lock')),false)
+    if (!existsSync(join(root,'payload.json'))) return {payload:null,log}
     const payload=JSON.parse(readFileSync(join(root,'payload.json'),'utf8'))
     assert.ok(!String(payload.report_text).includes('fixture-only'))
     return {payload,log}
@@ -363,3 +365,89 @@ test('full runner falls back safely if upstream capture anchor changes', () => {
   assert.match(log,/upstream capture hook unavailable/)
   assert.match(log,/uploaded: https:\/\/nodequality\.com\/r\/backup \(external\)/)
 })
+
+
+test('full NQ is monthly on day 1, IPQuality remains on days 1 and 15', () => {
+  const full=readFileSync(new URL('../public/nq-install.sh',import.meta.url),'utf8')
+  assert.match(full,/^OnCalendar=\*-\*-01 03:00:00 Asia\/Shanghai$/m)
+  assert.doesNotMatch(full,/^OnCalendar=\*-\*-01,15 /m)
+  assert.ok(runMocked('nq-install.sh',fixtureNq,'01').payload)
+  assert.equal(runMocked('nq-install.sh',fixtureNq,'15').payload,null)
+  for (const name of ['nq-ip-install.sh','nq-lite-install.sh']) {
+    assert.ok(runMocked(name,fixtureIp,'01').payload)
+    assert.ok(runMocked(name,fixtureIp,'15').payload)
+    assert.equal(runMocked(name,fixtureIp,'14').payload,null)
+  }
+})
+
+function simulateMonthlyUpgrade({cron=false,custom=false}={}) {
+  const root=mkdtempSync(join(tmpdir(),'cfsm-nq-monthly-'))
+  try {
+    mkdirSync(join(root,'bin'))
+    mkdirSync(join(root,'systemd'))
+    mkdirSync(join(root,'backups'))
+    writeFileSync(join(root,'config.conf'),'SERVER_ID=test\nSECRET=fixture-only\nWORKER_URL=https://example.invalid/update\n')
+    const timer=join(root,'cfsm-nodequality.timer')
+    const runner=join(root,'cfsm-nodequality')
+    const cronPath=join(root,'cron')
+    const initialRunner='#!/bin/bash\n# NodeQuality test started\n'
+    const initialTimer='[Unit]\nDescription=Run NodeQuality on the 1st and 15th at 03:00 Asia/Shanghai\n[Timer]\nOnCalendar=*-*-01,15 03:00:00 Asia/Shanghai\nPersistent=true\n'
+    const initialCron='# PAUSED */10 * * * * root '+runner+' --scheduled\n'
+    writeFileSync(runner,initialRunner,{mode:0o700})
+    if(cron)writeFileSync(cronPath,initialCron)
+    else writeFileSync(timer,initialTimer)
+    writeFileSync(join(root,'bin','id'),'#!/bin/bash\necho 0\n',{mode:0o700})
+    writeFileSync(join(root,'bin','systemctl'),[
+      '#!/bin/bash',
+      'echo "$*" >> "$CFSM_TEST_ROOT/systemctl.log"',
+      'case "$*" in',
+      '  "show cfsm-nodequality.timer -p FragmentPath --value") echo "$CFSM_TEST_ROOT/cfsm-nodequality.timer";;',
+      '  "show cfsm-nodequality.timer -p DropInPaths --value") if [ "$CFSM_TEST_CUSTOM" = 1 ]; then echo custom.conf; fi;;',
+      'esac',
+      'exit 0'
+    ].join('\n'),{mode:0o700})
+    let installer=readFileSync(new URL('../public/nq-install.sh',import.meta.url),'utf8')
+    for (const [from,to] of [
+      ['/usr/local/bin/cfsm-nodequality',runner],
+      ['/etc/systemd/system/cfsm-nodequality.timer',timer],
+      ['/etc/systemd/system/cfsm-nodequality.service',join(root,'service')],
+      ['/etc/cron.d/cfsm-nodequality',cronPath],
+      ['/etc/crontabs/root',join(root,'busybox-cron')],
+      ['/etc/config/cf-probe/config.conf',join(root,'config.conf')],
+      ['/tmp/cfsm-nodequality.lock',join(root,'lock')],
+      ['/root/cfsm-nodequality-backups',join(root,'backups')],
+      ['/run/systemd/system',join(root,'systemd')]
+    ])installer=installer.replaceAll(from,to)
+    const result=spawnSync('bash',['-s','--','--monthly-upgrade'],{
+      input:installer,encoding:'utf8',cwd:root,timeout:15000,
+      env:{...process.env,HOME:root,PATH:join(root,'bin')+':'+process.env.PATH,CFSM_TEST_ROOT:root,CFSM_TEST_CUSTOM:custom?'1':'0'}
+    })
+    const calls=existsSync(join(root,'systemctl.log'))?readFileSync(join(root,'systemctl.log'),'utf8'):''
+    if(custom){
+      assert.notEqual(result.status,0)
+      assert.match(result.stderr,/Custom timer path or drop-ins/)
+      assert.equal(readFileSync(runner,'utf8'),initialRunner)
+      assert.equal(readFileSync(timer,'utf8'),initialTimer)
+      assert.doesNotMatch(calls,/daemon-reload|try-restart/)
+    }else{
+      assert.equal(result.status,0,result.stderr+'\n'+result.stdout)
+      assert.match(result.stdout,/Full NodeQuality monthly schedule/)
+      assert.match(readFileSync(runner,'utf8'),/Local-first NodeQuality report/)
+      if(cron){
+        assert.equal(readFileSync(cronPath,'utf8'),initialCron)
+        assert.equal(calls,'')
+      }else{
+        assert.match(readFileSync(timer,'utf8'),/^OnCalendar=\*-\*-01 03:00:00 Asia\/Shanghai$/m)
+        assert.match(readFileSync(timer,'utf8'),/^Persistent=true$/m)
+        assert.match(calls,/daemon-reload/)
+        assert.match(calls,/try-restart cfsm-nodequality.timer/)
+        assert.doesNotMatch(calls,/enable|start cfsm-nodequality.service/)
+      }
+    }
+    assert.equal(existsSync(join(root,'lock')),false)
+  }finally{rmSync(root,{recursive:true,force:true})}
+}
+
+test('monthly migration upgrades standard timer without enabling paused timers', () => simulateMonthlyUpgrade())
+test('monthly migration preserves paused fallback cron', () => simulateMonthlyUpgrade({cron:true}))
+test('monthly migration refuses custom systemd drop-ins before replacing runner', () => simulateMonthlyUpgrade({custom:true}))

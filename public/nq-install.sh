@@ -3,9 +3,14 @@ set -euo pipefail
 
 export HOME="${HOME:-/root}"
 RUNNER_ONLY=0
+MONTHLY_UPGRADE=0
 case "$#" in
   0) ;;
-  1) if [ "$1" = "--runner-only" ]; then RUNNER_ONLY=1; else echo "[ERROR] Unsupported option: $1" >&2; exit 1; fi ;;
+  1) case "$1" in
+       --runner-only) RUNNER_ONLY=1 ;;
+       --monthly-upgrade) RUNNER_ONLY=1; MONTHLY_UPGRADE=1 ;;
+       *) echo "[ERROR] Unsupported option: $1" >&2; exit 1 ;;
+     esac ;;
   *) echo "[ERROR] Unsupported options" >&2; exit 1 ;;
 esac
 RUNNER=/usr/local/bin/cfsm-nodequality
@@ -61,9 +66,45 @@ if ! mkdir "$INSTALL_LOCK" 2>/dev/null; then
   exit 1
 fi
 RUNNER_TMP=""
-trap 'if [ -n "$RUNNER_TMP" ]; then rm -f "$RUNNER_TMP"; fi; rmdir "$INSTALL_LOCK" 2>/dev/null || true' EXIT
+TIMER_TMP=""
+trap 'if [ -n "$RUNNER_TMP" ]; then rm -f "$RUNNER_TMP"; fi; if [ -n "$TIMER_TMP" ]; then rm -f "$TIMER_TMP"; fi; rmdir "$INSTALL_LOCK" 2>/dev/null || true' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+# Only migrate the standard full-NodeQuality timer or a managed fallback cron.
+# Do not enable a disabled timer, resume paused cron, or touch IPQuality.
+SYSTEMD_RUNNING=0
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+  SYSTEMD_RUNNING=1
+fi
+if [ "$MONTHLY_UPGRADE" -eq 1 ]; then
+  if [ -e "$TIMER" ] || [ -L "$TIMER" ]; then
+    if [ ! -f "$TIMER" ] || [ -L "$TIMER" ] ||
+       [ "$(grep -c '^[[:space:]]*OnCalendar=' "$TIMER" || true)" -ne 1 ] ||
+       ! grep -Eq '^OnCalendar=\*-\*-01(,15)? 03:00:00 Asia/Shanghai$' "$TIMER"; then
+      echo "[ERROR] Unknown/custom timer; refusing to overwrite schedule" >&2
+      exit 1
+    fi
+    if [ "$SYSTEMD_RUNNING" -eq 1 ]; then
+      FRAGMENT="$(systemctl show cfsm-nodequality.timer -p FragmentPath --value)"
+      DROPINS="$(systemctl show cfsm-nodequality.timer -p DropInPaths --value)"
+      if [ "$FRAGMENT" != "$TIMER" ] || [ -n "$DROPINS" ]; then
+        echo "[ERROR] Custom timer path or drop-ins detected; inspect before migrating" >&2
+        exit 1
+      fi
+    fi
+    TIMER_TMP=$(mktemp "$TIMER.new.XXXXXX")
+    cp -p "$TIMER" "$TIMER_TMP"
+    sed -e 's/^OnCalendar=\*-\*-01,15 03:00:00 Asia\/Shanghai$/OnCalendar=*-*-01 03:00:00 Asia\/Shanghai/' \
+        -e 's/Run NodeQuality on the 1st and 15th at 03:00/Run NodeQuality on the 1st at 03:00/' \
+        "$TIMER" > "$TIMER_TMP"
+  elif ! grep -Fq "$RUNNER --scheduled" "$CRON_FILE" 2>/dev/null &&
+       ! grep -Fq "$RUNNER --scheduled" "$BUSYBOX_CRON" 2>/dev/null; then
+    echo "[ERROR] No standard full NodeQuality schedule found; inspect existing tasks" >&2
+    exit 1
+  fi
+fi
+
 RUNNER_TMP=$(mktemp "$RUNNER.new.XXXXXX")
 cat > "$RUNNER_TMP" <<'RUNNER_EOF'
 #!/usr/bin/env bash
@@ -110,13 +151,13 @@ cleanup() {
 
 mkdir -p "$STATE_DIR"
 
-# 非 systemd 的 cron 每 10 分钟唤醒一次；真正执行时间仍只允许北京时间 1/15 日 03 点。
+# 非 systemd 的 cron 每 10 分钟唤醒一次；完整 NQ 仅在北京时间每月 1 日 03 点执行。
 # POSIX TZ 写法 CST-8 不依赖 /usr/share/zoneinfo，可兼容精简系统。
 if [ "$SCHEDULED" -eq 1 ]; then
   BJ_DAY="$(TZ='CST-8' date '+%d')"
   BJ_HOUR="$(TZ='CST-8' date '+%H')"
   BJ_STAMP="$(TZ='CST-8' date '+%Y%m%d')"
-  if { [ "$BJ_DAY" != "01" ] && [ "$BJ_DAY" != "15" ]; } || [ "$BJ_HOUR" != "03" ]; then
+  if [ "$BJ_DAY" != "01" ] || [ "$BJ_HOUR" != "03" ]; then
     exit 0
   fi
   if [ -f "$LAST_RUN_FILE" ] && [ "$(cat "$LAST_RUN_FILE" 2>/dev/null || true)" = "$BJ_STAMP" ]; then
@@ -302,12 +343,29 @@ if [ -f "$RUNNER" ]; then
   mkdir -p -m 700 /root/cfsm-nodequality-backups
   BACKUP=$(mktemp -d /root/cfsm-nodequality-backups/local-report.XXXXXX)
   cp -p "$RUNNER" "$BACKUP/cfsm-nodequality"
+  if [ -n "$TIMER_TMP" ]; then
+    cp -p "$TIMER" "$BACKUP/cfsm-nodequality.timer"
+  fi
   echo "[INFO] Backup: $BACKUP/cfsm-nodequality"
 fi
 mv -f "$RUNNER_TMP" "$RUNNER"
 RUNNER_TMP=""
+if [ "$MONTHLY_UPGRADE" -eq 1 ]; then
+  if [ -n "$TIMER_TMP" ]; then
+    mv -f "$TIMER_TMP" "$TIMER"
+    TIMER_TMP=""
+    if [ "$SYSTEMD_RUNNING" -eq 1 ]; then
+      systemctl daemon-reload
+      systemctl try-restart cfsm-nodequality.timer
+      systemctl list-timers --all cfsm-nodequality.timer --no-pager || true
+    fi
+  fi
+  echo "[OK] Full NodeQuality monthly schedule: 1st at 03:00 Asia/Shanghai"
+  echo "[INFO] Existing enabled/paused state and CF agent preserved."
+  exit 0
+fi
 if [ "$RUNNER_ONLY" -eq 1 ]; then
-  echo "[OK] Existing NodeQuality runner updated; schedule and CF agent unchanged."
+  echo "[OK] Existing NodeQuality runner updated; timer/cron files and CF agent unchanged."
   exit 0
 fi
 
@@ -332,10 +390,10 @@ EOF
 
   cat > "$TIMER" <<'EOF'
 [Unit]
-Description=Run NodeQuality on the 1st and 15th at 03:00 Asia/Shanghai
+Description=Run NodeQuality on the 1st at 03:00 Asia/Shanghai
 
 [Timer]
-OnCalendar=*-*-01,15 03:00:00 Asia/Shanghai
+OnCalendar=*-*-01 03:00:00 Asia/Shanghai
 Persistent=true
 AccuracySec=1min
 
@@ -348,7 +406,7 @@ EOF
   rm -f "$CRON_FILE"
 
   echo "[OK] NodeQuality 定时任务已安装（systemd）"
-  echo "     时间：每月 1 日、15 日，北京时间 03:00"
+  echo "     时间：每月 1 日，北京时间 03:00"
   systemctl list-timers cfsm-nodequality.timer --no-pager || true
 elif [ -d /etc/cron.d ]; then
   cat > "$CRON_FILE" <<EOF
@@ -359,14 +417,14 @@ EOF
   chmod 644 "$CRON_FILE"
 
   echo "[OK] NodeQuality 定时任务已安装（cron.d fallback）"
-  echo "     脚本每 10 分钟检查一次，仅在北京时间每月 1/15 日 03 点真正执行。"
+  echo "     脚本每 10 分钟检查一次，仅在北京时间每月 1 日 03 点真正执行。"
 elif [ -d /etc/crontabs ]; then
   touch "$BUSYBOX_CRON"
   printf '%s\n' "*/10 * * * * $RUNNER --scheduled # CFSM_NODEQUALITY" >> "$BUSYBOX_CRON"
   chmod 600 "$BUSYBOX_CRON" 2>/dev/null || true
 
   echo "[OK] NodeQuality 定时任务已安装（BusyBox cron fallback）"
-  echo "     脚本每 10 分钟检查一次，仅在北京时间每月 1/15 日 03 点真正执行。"
+  echo "     脚本每 10 分钟检查一次，仅在北京时间每月 1 日 03 点真正执行。"
 else
   echo "[ERROR] 未检测到 systemd 或 cron，无法创建定时任务。" >&2
   exit 1
