@@ -176,12 +176,12 @@ awk '
     print "  if false; then # CFSM: omit extra IPv4 large packet suite"
     c++; next
   }
-  $0 == "  SPEEDTEST_ROWS+=(\"IPv6;\${values[0]};\${values[1]};\")" {
-    print "  SPEEDTEST_ROWS+=(\"IPv6;\${values[0]};\${values[1]:-};\")"
+  $0 == "  SPEEDTEST_ROWS+=(\"IPv6;${values[0]};${values[1]};\")" {
+    print "  SPEEDTEST_ROWS+=(\"IPv6;${values[0]};${values[1]:-};\")"
     d++; next
   }
-  $0 == "        SPEEDTEST_ROWS+=(\"IPv6;\${ipv6_values[0]};\${ipv6_values[1]};\")" {
-    print "        SPEEDTEST_ROWS+=(\"IPv6;\${ipv6_values[0]};\${ipv6_values[1]:-};\")"
+  $0 == "        SPEEDTEST_ROWS+=(\"IPv6;${ipv6_values[0]};${ipv6_values[1]};\")" {
+    print "        SPEEDTEST_ROWS+=(\"IPv6;${ipv6_values[0]};${ipv6_values[1]:-};\")"
     e++; next
   }
   { print }
