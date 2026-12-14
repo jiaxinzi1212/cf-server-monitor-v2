@@ -69,6 +69,7 @@ cat > "$RUNNER_TMP" <<'RUNNER_EOF'
 #!/usr/bin/env bash
 set -u
 umask 077
+export HOME="${HOME:-/root}"
 
 TMP_DIR=""
 LOG_FILE=/var/log/cfsm-nodequality.log
@@ -229,11 +230,14 @@ clean_report() {
 append_section() {
   printf '\n=== CFSM NQ: %s ===\n' "$1"
   if [ -s "$CFSM_NQ_CAPTURE/$2" ]; then
-    clean_report "$CFSM_NQ_CAPTURE/$2"
-    printf '\n'
-  else
-    printf '[未采集到该分区的输出]\n'
+    clean_report "$CFSM_NQ_CAPTURE/$2" > "$TMP_DIR/section-clean.txt"
+    if grep -q '[^[:space:]]' "$TMP_DIR/section-clean.txt"; then
+      cat "$TMP_DIR/section-clean.txt"
+      printf '\n'
+      return
+    fi
   fi
+  printf '[未采集到该分区的输出]\n'
 }
 
 LOCAL_VALID=0
